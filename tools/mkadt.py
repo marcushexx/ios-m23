@@ -4,10 +4,12 @@ Samsung Galaxy M23 5G (SM-M236B, m23xq, Qualcomm SM7225 "lagoon").
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from this phone's live FDT. Usage:
-  mkadt.py OUT.adt [--dump] [--qemu] [--ufs]
+  mkadt.py OUT.adt [--dump] [--qemu] [--ufs] [--touchfw=FILE]
 
 The UFS node is left out unless --ufs is given: without it the kernel has no
-storage driver at all and cannot touch Android's data.
+storage driver at all and cannot touch Android's data. --touchfw adds the
+phone's own Novatek firmware (vendor/firmware in recovery.img; never commit it)
+for bsd/dev/sweet_nvt.c.
 """
 import hashlib, os, struct, sys
 
@@ -80,7 +82,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, storage=False):
+def build(seed=None, qemu=False, storage=False, touchfw=None):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if not qemu else (PHYS_BASE, MEM_SIZE)
     # Carve the panic log off the top so the kernel never allocates over it.
@@ -245,11 +247,13 @@ def build(seed=None, qemu=False, storage=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([ufs] if storage and not qemu else []))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([ufs] if storage and not qemu else [])
+       + ([node('sweet-nvt', [ph(), ('firmware', touchfw)])] if touchfw else []))
 
 
 if __name__ == '__main__':
-    root = build(qemu='--qemu' in sys.argv, storage='--ufs' in sys.argv)
+    fw = next((open(a[10:], 'rb').read() for a in sys.argv if a.startswith('--touchfw=')), None)
+    root = build(qemu='--qemu' in sys.argv, storage='--ufs' in sys.argv, touchfw=fw)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

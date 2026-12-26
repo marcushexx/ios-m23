@@ -68,3 +68,16 @@ MPIDRs, CPU_ON trapped by an EL2 stub) all six cores come up and userspace runs.
 2026-12-27, phone, `m23-ios6-boot.img` (7566301c, SHA-256 verified on boot), cpus=6: the user reports the
 lock screen after about 2 minutes, against up to about 20 with cpus=1. The first boot also did one-time setup, so
 not all of the gain is necessarily from the cores.
+
+## Touch (in progress, not yet run on the phone)
+
+`xnu/patches/0092-m23xq-novatek-touch.patch` adds `bsd/dev/sweet_nvt.c`: the Novatek
+NT36672C on QUPv3 SE2 (SPI, FIFO, polled every 8 ms), enabled by `sweettouch=2`, started
+20 s after boot (`sweettouchdelay`). The IC has no flash, so the driver uploads its firmware
+at every boot. That file is Samsung/Novatek property: take it from your own `recovery.img`
+(`vendor/firmware/nt36672_m23xq_tianma.bin`) and pass it with `tools/mkadt.py --ufs
+--touchfw=FILE`; never commit it or an image that contains it.
+
+`shim/m23xq/test/nvt_test.c` runs the driver against a model of the bus and the IC. The model
+is written from the same vendor source, so it proves the logic, not the hardware. QEMU has
+neither device: keep `sweettouch=0` there.
