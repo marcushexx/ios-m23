@@ -16,4 +16,4 @@ First boot command line (one core, no storage, no board drivers, no root device)
 Never pass `ufsroot=userdata`, `ufsrw=1` or `sweetlog=1` while Android's data is still wanted.
 
 Build: `shim/m23xq/build.sh`. Test: `shim/m23xq/test/run.sh`. Pack: `shim/m23xq/pack.pl`.
-The kernel itself needs macOS (GitHub Actions workflow `xnu`); mkadt.py/mkpayload.py need Python 3.
+The kernel is built by the GitHub Actions workflow `xnu` on macos-15 with Xcode 16.4;
