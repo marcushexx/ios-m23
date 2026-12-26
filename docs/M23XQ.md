@@ -40,3 +40,9 @@ Read-only UFS test (`ufs_test.c`, image sha256
 `rd=ufsroot0 ufsroot=recovery` and no write option. In QEMU's UFS device (`test/ufs.sh`, writable
 disks): pass, wrong checksum and host-off cases behave, no disk byte changed, and XNU gets to
 `BSD root: ufsroot0` and the expected `cannot mount root`. Not yet run on the phone.
+
+2026-12-26, UFS test on the phone (same image, two photos): PASS. Host UFSHCI 3.0, cap 0x1587031f,
+hcs 0x10f; the GPT values equal those TWRP reports; 78 MiB of `recovery` read in 3.9 s with the
+backup's CRC-32. XNU then printed `cpu=0 mpidr=0x0 came alive; SGI1 OK`, `SWEET UFS: "recovery" on
+LUN 0: first block 0x29400, 78 MiB, read-only, DMA at 0x10f6e0000`, `BSD root: ufsroot0` and
+retried the mount as expected (4 attempts seen). Not shown: writes, more than one core, touch, buttons.
