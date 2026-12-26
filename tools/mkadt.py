@@ -144,7 +144,8 @@ def build(seed=None, qemu=False, storage=False):
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
-            ('compatible', cstr('qcom,kryo570') + cstr('ARM,v8')),
+            # kryo470 is what the kernel's SweetCPU driver matches: without it XNU waits for a CPU forever
+            ('compatible', cstr('qcom,kryo570') + cstr('qcom,kryo470') + cstr('ARM,v8')),
             ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology

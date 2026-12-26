@@ -29,3 +29,14 @@ XNU runs and prints up to `SWEET FB: AppleCLCD 1080x2408 ... presented as 1125x2
 line as in QEMU, with no panic on screen (seen in one photo). The hypervisor did not stop the
 kernel's own page tables. Not shown by this: long uptime, timer interrupts over time, more than
 one core, UFS, touch, buttons.
+
+Correction: that first boot stopped early because of our own device tree, not for lack of a root
+device. The CPU nodes said only `qcom,kryo570`, the kernel's SweetCPU driver matches
+`qcom,kryo470`, so XNU waited for a CPU forever. mkadt.py now lists both; no kernel change.
+
+Read-only UFS test (`ufs_test.c`, image sha256
+1673329b700786191afb3f3e44138da979e6e5f77d08c5f8dc9263d9fe3c01d4): the loader reads the whole
+`recovery` partition, compares its CRC-32 with the backup, waits 40 s, then starts XNU with
+`rd=ufsroot0 ufsroot=recovery` and no write option. In QEMU's UFS device (`test/ufs.sh`, writable
+disks): pass, wrong checksum and host-off cases behave, no disk byte changed, and XNU gets to
+`BSD root: ufsroot0` and the expected `cannot mount root`. Not yet run on the phone.

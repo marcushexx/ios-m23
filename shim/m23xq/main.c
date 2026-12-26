@@ -1,11 +1,17 @@
 /*
  * Galaxy M23 (m23xq) XNU loader. The boot path that m23-probe verified on the
- * phone, plus ios-sweet's loader.c. No storage code at all is linked in, and
+ * phone, plus ios-sweet's loader.c. No storage code is linked in unless it is built
+ * with UFS_TEST_BLOCKS/UFS_TEST_CRC (ufs_test.c: read only), and
  * nothing resets the phone by itself: on failure the reason stays on screen.
  */
 #include <stdint.h>
 #include "../console.h"
 #include "../loader.h"
+
+#ifndef UFS_TEST_WAIT
+#define UFS_TEST_WAIT 40
+#endif
+const char *ufs_test(const char *want, uint32_t want_blocks, uint32_t want_crc);
 
 #define rsr(r) ({ uint64_t _v; __asm__ volatile("mrs %0, " r : "=r"(_v)); _v; })
 
@@ -67,6 +73,18 @@ void probe_main(uint64_t dtb, uint64_t base)
 		con_str("ERROR", "not an SM7225 phone");
 		stop();
 	}
+#ifdef UFS_TEST_CRC
+	const char *why = ufs_test("recovery", UFS_TEST_BLOCKS, UFS_TEST_CRC);
+	con_skip();
+	con_str("UFS TEST", why ? why : "PASS: matches the backup");
+	if (why)
+		stop();
+	con_str("NOW", "take a photo, XNU starts in 40 s");
+	uint64_t t0 = rsr("cntvct_el0"), f = rsr("cntfrq_el0");
+	while (rsr("cntvct_el0") - t0 < UFS_TEST_WAIT * f)
+		__asm__ volatile("isb");
+	con_skip();
+#endif
 	con_str("ERROR", loader_boot(dtb));	/* only returns on failure */
 	stop();
 }
