@@ -17,3 +17,9 @@ Never pass `ufsroot=userdata`, `ufsrw=1` or `sweetlog=1` while Android's data is
 
 Build: `shim/m23xq/build.sh`. Test: `shim/m23xq/test/run.sh`. Pack: `shim/m23xq/pack.pl`.
 The kernel is built by the GitHub Actions workflow `xnu` on macos-15 with Xcode 16.4;
+
+2026-12-26, CI run 52009253869 (macos-15, Xcode 16.4): kernel built, 83 of 83 patches applied,
+sha256 d234a86428cb9b1a87c62ba1955327e622f7d060b23152a6e28b4381db24825a. In QEMU
+(`shim/m23xq/test/xnu.sh`) the real loader starts it at 0x10c000000 with the phone's ADT (only
+the GIC node swapped); it reaches the IOKit drivers and keeps taking timer interrupts, on
+Cortex-A55 and A76, with no exception other than IRQs. Not yet run on the phone.
