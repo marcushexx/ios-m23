@@ -46,3 +46,9 @@ hcs 0x10f; the GPT values equal those TWRP reports; 78 MiB of `recovery` read in
 backup's CRC-32. XNU then printed `cpu=0 mpidr=0x0 came alive; SGI1 OK`, `SWEET UFS: "recovery" on
 LUN 0: first block 0x29400, 78 MiB, read-only, DMA at 0x10f6e0000`, `BSD root: ufsroot0` and
 retried the mount as expected (4 attempts seen). Not shown: writes, more than one core, touch, buttons.
+
+2026-12-26, iOS root image built in WSL2 (Ubuntu 26.04, iOS 16.7.16 20H392 IPSW, SHA-256 checked).
+The WSL kernel has no HFS+: hfsplus.ko is built from the matching tag with gcc-13 (gcc 15 gives other
+symbol CRCs) and must be loaded with insmod after each WSL start. uutils `install` rejects numeric
+owners, so mkiosroot.sh needs `gnuinstall` there. A checksum rsync against Apple's images differs only
+in symlink modes and re-normalised names of localized DefaultShortcuts; fsck is clean. Not booted yet.
