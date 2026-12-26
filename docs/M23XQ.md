@@ -64,3 +64,7 @@ SHA-256 verified. Not yet started there; m23-ioslog-boot.img (1f0cc39f) is the b
 at about minute 16; no photo or log). `m23-ios6-boot.img` (7566301c) is the same image with
 `cpus=6 sweetlog=1`; not on the phone yet. In QEMU (`test/ios.sh SECONDS 6`, cores at the phone's
 MPIDRs, CPU_ON trapped by an EL2 stub) all six cores come up and userspace runs.
+
+2026-12-27, phone, `m23-ios6-boot.img` (7566301c, SHA-256 verified on boot), cpus=6: the user reports the
+lock screen after about 2 minutes, against up to about 20 with cpus=1. The first boot also did one-time setup, so
+not all of the gain is necessarily from the cores.
