@@ -59,3 +59,8 @@ wrote crash reports. The screen showed the Apple logo up to minute 15, then blac
 guest clock ran about 3 times too fast. Patch 0090 leaves sweetlog off: the cmdline needs `sweetlog=1`.
 Phone: the same root was written to userdata and m23-ios-boot.img (4034501a, no sweetlog) to boot, both
 SHA-256 verified. Not yet started there; m23-ioslog-boot.img (1f0cc39f) is the build with logging.
+
+2026-12-27, phone: the user reports the iOS 16.7.16 LOCK SCREEN on the M23, cpus=1 (after a black screen
+at about minute 16; no photo or log). `m23-ios6-boot.img` (7566301c) is the same image with
+`cpus=6 sweetlog=1`; not on the phone yet. In QEMU (`test/ios.sh SECONDS 6`, cores at the phone's
+MPIDRs, CPU_ON trapped by an EL2 stub) all six cores come up and userspace runs.
