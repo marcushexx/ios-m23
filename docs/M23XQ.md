@@ -52,3 +52,10 @@ The WSL kernel has no HFS+: hfsplus.ko is built from the matching tag with gcc-1
 symbol CRCs) and must be loaded with insmod after each WSL start. uutils `install` rejects numeric
 owners, so mkiosroot.sh needs `gnuinstall` there. A checksum rsync against Apple's images differs only
 in symlink modes and re-normalised names of localized DefaultShortcuts; fsck is clean. Not booted yet.
+
+2026-12-27, iOS root on QEMU's UFS (cpus=1): boots to userspace. After 20 min the overlay held 1468 new
+files, SpringBoard's IconState.plist among them; only `aggregated` (every ~70 s) and `contactsd` (once)
+wrote crash reports. The screen showed the Apple logo up to minute 15, then black; reason unknown. The
+guest clock ran about 3 times too fast. Patch 0090 leaves sweetlog off: the cmdline needs `sweetlog=1`.
+Phone: the same root was written to userdata and m23-ios-boot.img (4034501a, no sweetlog) to boot, both
+SHA-256 verified. Not yet started there; m23-ioslog-boot.img (1f0cc39f) is the build with logging.
