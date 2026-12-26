@@ -1,0 +1,18 @@
+ENTRY(_head)
+SECTIONS
+{
+	. = 0;
+	.text : { *(.text.head) *(.text*) }
+	.rodata : { *(.rodata*) }
+	.data : { *(.data*) *(.got*) }
+	. = ALIGN(16);
+	_bss_start = .;
+	.bss : { *(.bss*) *(COMMON) }
+	. = ALIGN(16);
+	_bss_end = .;
+	. += 0x8000;
+	. = ALIGN(4096);
+	_stack_top = .;
+	_end = .;
+	/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.ARM.*) }
+}

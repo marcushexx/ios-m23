@@ -8,3 +8,6 @@ shim/out/
 xnu/out/
 xnu/out-*/
 __pycache__/
+
+shim/m23xq/out/
+shim/m23xq/test/out/
