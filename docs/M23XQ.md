@@ -4,7 +4,7 @@ Verified on the phone (probe v1): boot from BOOT at EL1 with the MMU off, 16K pa
 atomics, no PAC, 19.2 MHz timer, GICv3, framebuffer 0xa0000000 1080x2408 (video mode, writes
 are visible at once), RAM samples from 0x120000000 to 0x15f000000, PSCI 1.1, watchdog off.
 
-Not verified: XNU itself, Samsung's hypervisor (RKP/uH) against XNU's page tables,
+Not verified (see the log below for what has run since):
 interrupts, secondary cores, UFS, touch (Novatek NT36672C on SPI, 0x888000), buttons.
 
 Kernel RAM: 0x10c000000 + 0x74000000. No UFS node in the ADT unless `mkadt.py --ufs`.
@@ -22,4 +22,10 @@ The kernel is built by the GitHub Actions workflow `xnu` on macos-15 with Xcode 
 sha256 d234a86428cb9b1a87c62ba1955327e622f7d060b23152a6e28b4381db24825a. In QEMU
 (`shim/m23xq/test/xnu.sh`) the real loader starts it at 0x10c000000 with the phone's ADT (only
 the GIC node swapped); it reaches the IOKit drivers and keeps taking timer interrupts, on
-Cortex-A55 and A76, with no exception other than IRQs. Not yet run on the phone.
+Cortex-A55 and A76, with no exception other than IRQs.
+
+2026-12-26, first boot on the phone (boot image sha256 07025cad33a3d477012ac5e95c0f4d9f00c8321ca32af11516ba5d91edf991b1):
+XNU runs and prints up to `SWEET FB: AppleCLCD 1080x2408 ... presented as 1125x2436`, the same last
+line as in QEMU, with no panic on screen (seen in one photo). The hypervisor did not stop the
+kernel's own page tables. Not shown by this: long uptime, timer interrupts over time, more than
+one core, UFS, touch, buttons.
