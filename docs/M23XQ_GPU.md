@@ -411,4 +411,15 @@ Cause, read from the 16.7.16 QuartzCore and libMobileGestalt: `CADeviceUseCIF10`
 MobileGestalt's `HasExtendedColorDisplay`, which is true when `/product`
 `artwork-display-gamut` is `P3`. That is the iPhone X's value, copied by mkadt.py.
 mkadt.py now writes `sRGB`, which should keep the surfaces BGRA. A boot-image-only change:
-the kernel, the library and the command line stay the same. Not run on the phone yet.
+the kernel, the library and the command line stay the same. See the second boot.
+
+**Second boot, 2026-12-27: failed later.** The sRGB change works: the 1125x2436 screen
+surface is BGRA (0x42475241), the library attaches it and the first draw is prepared.
+Then backboardd crashes in `IOSurfaceClientGetBulkAttachments`, still with no GPU submit.
+
+Cause: IOSurface selector 6 (wrap client image) was answered with success and zeros, so
+the surface had no state page. frokfrdk/ios-sweet already fixed this in its own version
+of patch 0046. `0105-m23xq-surface-client-memory.patch` brings those changes over: it
+refuses selectors 6 and 7, honours `IOSurfaceAddress`, aligns rows to 64 bytes and pads
+to 4 rows. It applies cleanly; not compiled or run yet. All other patches the two
+projects share are identical.
