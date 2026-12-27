@@ -78,3 +78,20 @@ Phone run, 2026-12-27: `stage 0 done`, iOS kept running.
 - Speed bin 169, 800 MHz maximum.
 - No GPU register was touched, so the hypervisor question is still open.
 - Same log: driverkitd is killed repeatedly (signal 9); cause not examined.
+
+## Stage 1 (patch 0095, not yet built or run on the phone)
+
+- `sweetgpu=2` runs stage 0, then powers the CX side: CX GDSC, GPLL0 votes and
+  three GCC branches, GMU clock at 200 MHz, four gpucc branches. Then it reads
+  GMU registers, the always-on counter, ITCM and cx_misc. `sweetgpu=1` is
+  unchanged. The GPU block at 0x3d00000 and the GX side stay untouched.
+- Derived from the Pixel's stage 1 (`frokfrdk/ios-sweet` 0095 and 0096, MIT);
+  addresses and bits from Samsung's gcc-lagoon.c, gpucc-lagoon.c and the live
+  device tree. Lagoon has no cx_apb branch.
+- Samsung's kernel also sets GCC_GPU_MISC bits 1:0; this stage only logs them.
+- No CX voltage vote is made; it relies on the level the bootloader left.
+- Success: always-on counter advances by about 19200 per millisecond.
+- A "next:" line with no result after it marks where the bus hung or the
+  hypervisor refused the access. That may also reboot the phone.
+- `gpu_test.c` simulates these registers from the vendor drivers. It cannot
+  show what the hypervisor allows.

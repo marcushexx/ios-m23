@@ -1,8 +1,11 @@
 /*
- * Host test of the M23 GPU stage 0 (patch 0094): the real sweet_rpmh.c and
+ * Host test of the M23 GPU stages 0 and 1 (patches 0094, 0095): the real sweet_rpmh.c and
  * sweet_gpu.c run on fake memory, with the firmware files given as arguments
  * SQE GMU ZAP-MDT ZAP-B02 and a made-up cmd-db. MMIO writes trap: the
  * registers and the cmd-db are mapped read-only while the thread runs.
+ * Stage 1 registers are simulated: an access that would hang the bus, a write
+ * outside the expected list or any access to the GPU block itself is fatal.
+ * The model follows the vendor drivers; it says nothing about the hypervisor.
  */
 #include "gpu_stub/k.h"
 #include <sys/mman.h>
@@ -10,11 +13,16 @@
 #include <fcntl.h>
 #include <unistd.h>
 #define ARM64_BOARD_CONFIG_SWEET 1
+#define SWEET_GPU_HOST_TEST 1
+static uint32_t gpu_rd(vm_offset_t base, uint32_t off);
+static void gpu_wr(vm_offset_t base, uint32_t off, uint32_t val);
 #include "sweet_rpmh.c"
 #include "sweet_gpu.c"
 
 static uint8_t *rsc, *db, *qf, *ram;
 static uint64_t blob_pa[4], blob_len[4];
+static uint8_t *gcc, *cc, *gmu, *cxm;
+static int fault;       /* 1 GDSC never comes up, 2 cfg_ahb off at start, 3 RCG stuck, 4 CX already on */
 static int level = 1, missing = -1, badrange = -1;
 #define RAM_PA 0x100000000ull
 #define RAM_SZ 0x400000ull
@@ -24,6 +32,10 @@ vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t len)
 	if (pa >= 0x18220000u && pa + len <= 0x18224000u) return (vm_offset_t)rsc + (pa - 0x18220000u);
 	if (pa >= 0x80860000u && pa + len <= 0x80880000u) return (vm_offset_t)db + (pa - 0x80860000u);
 	if (pa == 0x786014u && len == 4) return (vm_offset_t)qf + 0x14;
+	if (pa == 0x100000u && len <= 0x1f0000u) return (vm_offset_t)gcc;
+	if (pa == 0x3d90000u && len == 0x9000u) return (vm_offset_t)cc;
+	if (pa == 0x3d6a000u && len == 0x31000u) return (vm_offset_t)gmu;
+	if (pa == 0x3d9e000u && len == 0x1000u) return (vm_offset_t)cxm;
 	fprintf(stderr, "UNEXPECTED MAP %#lx+%#lx\n", (long)pa, (long)len); exit(3);
 }
 vm_offset_t ml_static_ptovirt(uint64_t pa) { return (vm_offset_t)ram + (pa - RAM_PA); }
@@ -47,8 +59,56 @@ static uint8_t *pg(size_t n) { return mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRI
 static void p16(uint32_t o, uint16_t v) { memcpy(db + o, &v, 2); }
 static void p32(uint8_t *b, uint32_t o, uint32_t v) { memcpy(b + o, &v, 4); }
 
+static uint32_t g32(uint8_t *b, uint32_t o) { uint32_t v; memcpy(&v, b + o, 4); return v; }
+static void die(const char *w, uint32_t o) { printf("SIM FATAL: %s at %#x\n", w, o); exit(4); }
+static int cfg_on(void) { return g32(gcc, 0x45004) & 1; }
+static int cx_on(void) { return g32(cc, 0x1540) >> 31; }
+static void check(uint8_t *b, uint32_t o)
+{
+	if (o & 3) die("unaligned", o);
+	if (b == cc && (!cfg_on() || o >= 0x9000)) die("gpucc bus hang", o);
+	if ((b == gmu || b == cxm) && (!cx_on() || !(g32(cc, 0x1098) & 1) || !(g32(cc, 0x109c) & 1) ||
+	    !(g32(cc, 0x1078) & 1) || !(g32(gcc, 0x4500c) & 1))) die("GMU bus hang", o);
+}
+static uint32_t gpu_rd(vm_offset_t base, uint32_t off)
+{
+	uint8_t *b = (uint8_t *)base; static uint32_t ticks = 0xffffff00u;
+	check(b, off);
+	if (b == gmu && off == 0x1f888u * 4 - 0x6a000u) return ticks += 19200;
+	if (b == gmu && off == 0x1f889u * 4 - 0x6a000u) return ticks < 0x80000000u;
+	return g32(b, off);
+}
+static void gpu_wr(vm_offset_t base, uint32_t off, uint32_t val)
+{
+	uint8_t *b = (uint8_t *)base;
+	check(b, off);
+	printf("SIM WRITE %s+%#x = %#010x\n", b == gcc ? "gcc" : b == cc ? "gpucc" : "?", off, val);
+	if (b == gcc && off == 0x52008) {
+		if ((val ^ g32(gcc, off)) & ~0x180u) die("foreign GCC vote changed", val);
+	} else if (b == gcc && (off == 0x45004 || off == 0x2d038 || off == 0x4500c || off == 0x45014)) {
+		if ((val & 1) && (off == 0x45004 || off == 0x2d038 || cx_on())) val &= ~(1u << 31);
+	} else if (b == cc && off == 0x106c) {
+		p32(cc, 0x1540, (val & 1) || fault == 1 ? 0 : 1u << 31);
+	} else if (b == cc && off == 0x1124) {
+		if ((val & 0x71f) != 0x602) die("wrong GMU clock", val);
+	} else if (b == cc && off == 0x1120) {
+		if (!(g32(gcc, 0x52008) & 0x100)) die("RCG switched without GPLL0-div", off);
+		if (fault != 3) val &= ~1u;
+	} else if (b == cc && (off == 0x1078 || off == 0x109c || off == 0x1098 || off == 0x108c)) {
+		if (val & 1) val &= ~(1u << 31);
+	} else die("unexpected write", off);
+	p32(b, off, val);
+}
+
 int main(int c, char **v)
 {
+	if (c > 8) fault = atoi(v[8]);
+	gcc = pg(0x1f0000); cc = pg(0x9000); gmu = pg(0x31000); cxm = pg(0x1000);
+	p32(gcc, 0x45004, fault == 2 ? 1u << 31 : 1); p32(gcc, 0x52008, 0x40000201); p32(gcc, 0x4514c, 1);
+	p32(gcc, 0x2d038, 1u << 31); p32(gcc, 0x4500c, 1u << 31); p32(gcc, 0x45014, 1u << 31);
+	p32(cc, 0x106c, 0x00222001); p32(cc, 0x1078, 1);
+	p32(cc, 0x109c, 1u << 31); p32(cc, 0x1098, 1u << 31); p32(cc, 0x108c, 1u << 31);
+	if (fault == 4) { p32(cc, 0x106c, 0x8000); p32(cc, 0x1540, 1u << 31); }
 	if (c < 5) return 2;
 	if (c > 5) level = atoi(v[5]);
 	if (c > 6) missing = atoi(v[6]);
