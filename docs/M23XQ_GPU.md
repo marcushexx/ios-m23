@@ -42,7 +42,7 @@ The firmware was copied read-only from the phone to `research/m23-gpu/fw`
 - Does Samsung's hypervisor let EL1 touch the GPU and its SMMU?
 - Does TrustZone accept the zap load from our kernel?
 - The zap address is not page aligned, unlike the Pixel's.
-- RPMh levels, speed bin and GCC debug/misc offsets still need checking.
+- GCC debug/misc offsets still need checking (RPMh levels and speed bin: see stage 0).
 - Whether the Pixel's GPU memory map fits the M23 RAM layout.
 
 ## Order of work
@@ -57,7 +57,7 @@ The firmware was copied read-only from the phone to `research/m23-gpu/fw`
 
 Each stage is behind the boot-arg `sweetgpu=N`; without it the GPU is untouched.
 
-## Stage 0 (patch 0094, not yet run on the phone)
+## Stage 0 (patch 0094, works on the phone)
 
 - `sweetgpu=1` starts it 60 s after boot. It checks the firmware, lists cmd-db
   and reads the speed bin. It writes no register and touches no GPU block.
@@ -68,3 +68,13 @@ Each stage is behind the boot-arg `sweetgpu=N`; without it the GPU is untouched.
   --blob GPU-ZAP-MDT=... --blob GPU-ZAP-B02=...` (packer change from
   `frokfrdk/ios-sweet`, MIT).
 - `shim/m23xq/test/gpu_test.c` runs the real code on fake, read-only registers.
+
+Phone run, 2026-12-27: `stage 0 done`, iOS kept running.
+
+- All four firmware blobs arrived intact (hashes equal the files, headers ok).
+- cmd-db at 0x80860000 is valid (magic 0x0c0330db). RSC drv 2, 8 TCS, 16 commands.
+- cx.lvl 0x30000: 0 16 64 128 192 256 384. mx.lvl 0x30010: 0 16 64 128 192 256 320 384.
+- gfx.lvl 0x30050: 0 64 128 192 256 320 384 416.
+- Speed bin 169, 800 MHz maximum.
+- No GPU register was touched, so the hypervisor question is still open.
+- Same log: driverkitd is killed repeatedly (signal 9); cause not examined.
