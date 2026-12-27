@@ -1,6 +1,7 @@
 # GPU on the M23: comparison and plan
 
-Paper study, 2026-12-27. No GPU code has been written or run on the M23.
+2026-12-27. Stage 0 is written (patch 0094) and host-tested; no GPU code has run
+on the M23.
 Results of the other two projects are their authors' own reports.
 
 ## Sources
@@ -55,3 +56,15 @@ The firmware was copied read-only from the phone to `research/m23-gpu/fw`
 8. Metal, only after 7 works.
 
 Each stage is behind the boot-arg `sweetgpu=N`; without it the GPU is untouched.
+
+## Stage 0 (patch 0094, not yet run on the phone)
+
+- `sweetgpu=1` starts it 60 s after boot. It checks the firmware, lists cmd-db
+  and reads the speed bin. It writes no register and touches no GPU block.
+- cmd-db: the M23's device tree names the RAM itself, 0x80860000 + 0x20000. The
+  Pixel and sweet read a locator at 0x0c3f000c, which this tree does not have.
+- Speed bin: byte 0x786015. TWRP offers at most 800 MHz, so 169 is expected.
+- Firmware goes in with `mkpayload.py --blob GPU-SQE=... --blob GPU-GMU=...
+  --blob GPU-ZAP-MDT=... --blob GPU-ZAP-B02=...` (packer change from
+  `frokfrdk/ios-sweet`, MIT).
+- `shim/m23xq/test/gpu_test.c` runs the real code on fake, read-only registers.
