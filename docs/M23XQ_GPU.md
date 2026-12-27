@@ -25,7 +25,7 @@ Results of the other two projects are their authors' own reports.
 | GMU firmware | a618_gmu.bin | a619_gmu.bin (32768 bytes) |
 | SQE firmware | a630_sqe.fw | a630_sqe.fw (32264 bytes) |
 | Zap firmware, PAS id | a615_zap, 13 | a615_zap, 13 |
-| Zap memory | 0x97715000 | 0x8b715400, size 0x2000 |
+| Zap memory | 0x97715000 | 0xf0d00000, size 0x1000 (see stage 5) |
 | GCC cfg_ahb / memnoc / snoc_dvm / ddrss axi | 0x71004 / 0x7100c / 0x71018 / 0x4452c | 0x45004 / 0x4500c / 0x45014 / 0x2d038 |
 | GPLL0 votes | 0x52004 bits 15, 16 | 0x52008 bits 7, 8 |
 | GPU PLL0 L / alpha | 0x12 / 0xc000 | 0x1a / 0x5aaa |
@@ -42,7 +42,6 @@ The firmware was copied read-only from the phone to `research/m23-gpu/fw`
 - Does Samsung's hypervisor let EL1 touch the GPU block and its SMMU? (GCC, gpucc,
   GMU and cx_misc are allowed: see stage 1.)
 - Does TrustZone accept the zap load from our kernel?
-- The zap address is not page aligned, unlike the Pixel's.
 - GCC debug/misc offsets still need checking (RPMh levels and speed bin: see stage 0).
 - Whether the Pixel's GPU memory map fits the M23 RAM layout.
 
@@ -268,3 +267,34 @@ Phone, 2026-12-27, `sweetcp=6`: **stage 4 passed.** The first marker and all 80
 batches of 64 landed (logged batches idle within 10 us), two ring wraps, last
 value 0x5ee723ff, RPTR = WPTR 2059, tripwire page unchanged. Hold: markers
 0x5ee72001..3 at 10, 20 and 30 s, no CP, CP_PROTECT or SMMU fault.
+
+## Stage 5 (patch 0099, not yet run on the phone)
+
+`sweetgpu=6 sweetgmu=6 sweetcp=5 sweetzap=N`: stages 0 to 4 (through 4.5), then
+the zap shader (new `sweet_zap.c`, from the Pixel's patches 0109 and 0110).
+TrustZone checks Samsung's signature on a615_zap; we only ask it to load the
+file, as Android does. `sweetzap=N` stops after step 5.N:
+
+| Step | What |
+|---|---|
+| 5.0 | read-only secure monitor queries, file checks, metadata copy |
+| 5.1 | one GPU write to our scratch page while still in secure mode, logged only |
+| 5.2 | PAS_INIT_IMAGE (signature), PAS_MEM_SETUP |
+| 5.3 | zap code into its memory, PAS_AUTH_AND_RESET |
+| 5.4 | CP_SET_SECURE_MODE 0 |
+| 5.5 | GPU writes to the scratch page, checked by the CPU |
+| 5.6 | a write and a marker every 10 s for 30 s |
+
+- Zap memory: the live FDT's gpu_region@8b715400 is not page aligned and
+  nothing refers to it. Mainline had the same address for this chip and replaced
+  it as wrong (commit 44bcded2be, "sm6350: Fix ZAP region") with 0xf0d00000,
+  size 0x1000. We use that: plain DRAM on this phone (TWRP's /proc/iomem), below
+  XNU's RAM (0x10c000000). The image is relocatable, so TrustZone is told the address.
+- RBBM_SECVID_TRUST_CNTL is never written. After 5.2 the metadata and after 5.3
+  the zap memory belong to TrustZone and are not touched again.
+- PAS_IS_SUPPORTED is logged only (it read 0 for everything on the Pixel).
+- Planned boots, as on the Pixel: `sweetzap=0`, then 3, then 6.
+
+Host test: each `sweetzap` stops where it should; a model TrustZone checks call
+order, arguments, metadata and code, and makes later access fatal; 10 new
+injected failures stop at their step, and a dropped secure write is accepted.

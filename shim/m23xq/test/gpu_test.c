@@ -1,5 +1,5 @@
 /*
- * Host test of the M23 GPU stages 0 to 4 (patches 0094 to 0098): the real sweet_rpmh.c and
+ * Host test of the M23 GPU stages 0 to 5 (patches 0094 to 0099): the real sweet_rpmh.c and
  * sweet_gpu.c run on fake memory, with the firmware files given as arguments
  * SQE GMU ZAP-MDT ZAP-B02 and a made-up cmd-db. MMIO writes trap: the
  * registers and the cmd-db are mapped read-only while the thread runs.
@@ -25,6 +25,8 @@ static void smmu_wr64(vm_offset_t base, uint32_t off, uint64_t val);
 #include "sweet_smmu.c"
 #include "sweet_gmu.c"
 #include "sweet_cp.c"
+static void zap_smc(const uint64_t in[8], uint64_t out[4], uint64_t *a6);
+#include "sweet_zap.c"
 
 static uint8_t *rsc, *db, *qf, *ram;
 static uint64_t blob_pa[5], blob_len[5];
@@ -34,8 +36,12 @@ static int fault;       /* 1 GDSC never comes up, 2 cfg_ahb off at start, 3 RCG 
                          * 10 PDC write dropped, 11 SMMU fault at CM3 start, 12 wrong gfx.lvl table,
                          * 13 GPU SMR refused, 14 GPU bank fault, 15 GPU stalled, 16 bank 0 in use,
                          * 17 GBIF halt stuck, 18 address mode refused, 19 SQE fetch faults, 20 ME_INIT hangs,
-                         * 21 marker lost in batch 40, 22 stray GPU write, 23 CP_HW_FAULT in the hold */
-static int level = 1, missing = -1, badrange = -1, stop = 0, cpstop = 0;
+                         * 21 marker lost in batch 40, 22 stray GPU write, 23 CP_HW_FAULT in the hold,
+                         * 24 no SMC64, 25 INIT_IMAGE refused, 26 AUTH_AND_RESET refused, 27 EBUSY for ever,
+                         * 28 SET_SECURE_MODE hangs, 29 DRAM write lost, 30 carve-out bit stuck, 31 secure write
+                         * dropped (allowed), 32 stray word in the hold, 33 INTERRUPTED for ever, 34 MEM_SETUP refused */
+static int level = 1, missing = -1, badrange = -1, stop = 0, cpstop = 0, zapstop = 0;
+static uint8_t *carve; static int tz, zapped, unsecure, intr_n; static uint64_t tz_md;
 #define RAM_PA 0x100000000ull
 #define RAM_SZ 0x400000ull
 
@@ -52,11 +58,12 @@ vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t len)
 	if (pa == 0xb290000u && len == 0x10000u) return (vm_offset_t)pcfg;
 	if (pa == 0xb490000u && len == 0x10000u) return (vm_offset_t)pseq;
 	if (pa == 0x3d00000u && (len == 0x10000u || (level >= 5 && len == 0x40000u))) return (vm_offset_t)gpub;
+	if (pa == 0xf0d00000u && len == 0x1000u && level >= 6 && !tz) return (vm_offset_t)carve;
 	fprintf(stderr, "UNEXPECTED MAP %#lx+%#lx\n", (long)pa, (long)len); exit(3);
 }
 vm_offset_t ml_io_map_wcomb(vm_offset_t pa, vm_size_t len) { if (pa != blob_pa[4] || len != blob_len[4]) exit(3); return (vm_offset_t)ram + (pa - RAM_PA); }
 vm_offset_t ml_static_ptovirt(uint64_t pa) { return (vm_offset_t)ram + (pa - RAM_PA); }
-int PE_parse_boot_argn(const char *n, void *p, int s) { if (!strcmp(n, "sweetgpu")) { memcpy(p, &level, s); return 1; } if (!strcmp(n, "sweetcp")) { memcpy(p, &cpstop, s); return 1; } if (!strcmp(n, "sweetgmu")) { memcpy(p, &stop, s); return 1; } return 0; }
+int PE_parse_boot_argn(const char *n, void *p, int s) { if (!strcmp(n, "sweetgpu")) { memcpy(p, &level, s); return 1; } if (!strcmp(n, "sweetzap")) { memcpy(p, &zapstop, s); return 1; } if (!strcmp(n, "sweetcp")) { memcpy(p, &cpstop, s); return 1; } if (!strcmp(n, "sweetgmu")) { memcpy(p, &stop, s); return 1; } return 0; }
 int SecureDTLookupEntry(void *b, const char *p, DTEntry *e) { (void)b; *e = p; return kSuccess; }
 int SecureDTGetProperty(DTEntry e, const char *n, void const **v, unsigned *s)
 {
@@ -145,6 +152,23 @@ static void cp_run(void)
 		uint32_t w, h = NEXT();
 		if (h >> 28 == 7) {
 			uint32_t n = h & 0x3fff, op = h >> 16 & 0x7f, p[8];
+			if (me_init && level >= 6 && (op == 0x3d || op == 0x66)) {
+				if ((h >> 15 & 1) != par(n) || (h >> 23 & 1) != par(op) || n != (op == 0x3d ? 3u : 1u)) die("PKT7", h);
+				for (uint32_t i = 0; i < n; i++) p[i] = NEXT();
+				if (op == 0x66) {
+					if (p[0] || !zapped) die("SET_SECURE_MODE without the zap", p[0]);
+					if (fault == 28) { p32(gpub, 0x210 * 4, 0x5); return; }
+					unsecure = 1; continue;
+				}
+				uint8_t *m = gpu_mem(p[0] | (uint64_t)p[1] << 32);
+				if (zapstop < 1 || (zapstop < 5 && p[2] != 0xc0ffee00)) die("DRAM write too early", p[2]);
+				if (unsecure ? p[2] == 0xc0ffee00 : p[2] != 0xc0ffee00) die("DRAM write in the wrong mode", p[2]);
+				if ((fault == 29 && p[2] == 0xc0ffee01) || (fault == 31 && !unsecure)) continue;
+				if (*(uint32_t *)((uintptr_t)m & ~0xfffull) == 0) die("DRAM write outside the scratch page", p[0]);
+				p32(m, 0, p[2]);
+				if (fault == 32 && p[2] == 0xc0ff2002) p32(m, 40, 7);
+				continue;
+			}
 			if ((h >> 15 & 1) != par(n) || (h >> 23 & 1) != par(op) || op != 0x48 || n != 8 || me_init) die("PKT7", h);
 			for (int i = 0; i < 8; i++) p[i] = NEXT();
 			if (p[0] != 0x2f || p[1] != 3 || p[2] != 0x20000000 || p[3] | p[4] | p[5] | p[6] | p[7]) die("ME_INIT", p[0]);
@@ -161,6 +185,41 @@ static void cp_run(void)
 		} else die("packet", h);
 	}
 	p32(gpub, 0x806 * 4, rp);
+}
+/* ---- model TrustZone: the SCM calls in the order and with the arguments mainline uses ---- */
+static void zap_smc(const uint64_t in[8], uint64_t out[4], uint64_t *a6)
+{
+	static uint64_t cur, sess;
+	out[0] = out[1] = out[2] = out[3] = 0;
+	if (level < 6 || cpstop < 5) die("SMC too early", 0);
+	if (sess) { if (in[0] != 1 || *a6 != sess) die("resume of an interrupted call", in[0]); }
+	else { if (*a6 || in[5] || in[7]) die("SMC extra arguments", 0); cur = in[0]; }
+	if (cur == 0xc2000601) { if (in[1] != 1 || in[2] != 0x02000601) die("probe", in[2]); out[0] = fault == 24 ? -1ull : 0; out[1] = 1; return; }
+	if (cur == 0x42000601) { if (in[1] != 1) die("IS_CALL_AVAIL", in[1]); out[1] = 1; return; }
+	if (cur == 0x42000207) { if (in[1] != 1) die("IS_SUPPORTED", in[1]); return; }
+	if (in[2] != 13) die("PAS id", in[2]);
+	if (cur == 0x42000201) {
+		if (zapstop < 2 || in[1] != 0x82 || (in[3] & 0xfff) || tz) die("INIT_IMAGE", in[1]);
+		if (fault == 27) { out[0] = -12ll; return; }
+		if (fault == 33 || intr_n < 3) { intr_n++; out[0] = 1; *a6 = sess = 0x5e55 + intr_n; return; }
+		sess = 0;
+		if (memcmp(gpu_mem(in[3]), ram + (blob_pa[2] - RAM_PA), blob_len[2])) die("metadata", 0);
+		if (fault == 25) { out[0] = -3ll; return; }
+		tz_md = in[3]; tz = 1; return;
+	}
+	if (cur == 0x42000202) {
+		if (tz != 1 || in[1] != 3 || in[3] != 0xf0d00000 || in[4] != 0x1000) die("MEM_SETUP", in[3]);
+		if (fault == 34) { out[0] = -3ll; return; }
+		tz = 2; return;
+	}
+	if (cur == 0x42000205) {
+		if (tz != 2 || zapstop < 3 || in[1] != 1) die("AUTH_AND_RESET", in[1]);
+		if (memcmp(carve, ram + (blob_pa[3] - RAM_PA), blob_len[3])) die("zap code", 0);
+		mprotect(carve, 0x1000, PROT_NONE);     /* the XPU: any later access is fatal */
+		if (fault == 26) { out[0] = -1ll; return; }
+		tz = 3; zapped = 1; return;
+	}
+	die("unexpected SMC", cur);
 }
 static void cp_wrote(uint32_t r, uint32_t v)
 {
@@ -270,6 +329,10 @@ static void gpu_wr(vm_offset_t base, uint32_t off, uint32_t val)
 		if (b == pcfg && (val == 0x10108)) val = 0x10100;       /* as the Pixel reads it back */
 		p32(b, off, val); return;
 	}
+	if (b == carve) {
+		if (tz != 2 || zapstop < 3 || off >= blob_len[3]) die("carve-out write", off);
+		p32(b, off, fault == 30 && off == 0x40 ? val ^ 1 : val); return;
+	}
 	if (b == gpub) {
 		uint32_t r = off / 4;
 		if (level < 5) die("GPU block write", off);
@@ -313,7 +376,8 @@ int main(int c, char **v)
 	if (c > 8) fault = atoi(v[8]);
 	if (c > 9) stop = atoi(v[9]);
 	if (c > 10) cpstop = atoi(v[10]);
-	smm = pg(0x10000); pcfg = pg(0x10000); pseq = pg(0x10000); gpub = pg(0x40000); p32(gpub, 0x3c46 * 4, 3); p32(gpub, 0xf400 * 4, 1); p32(gpub, 0x16 * 4, 0xdeafbead); p32(gpub, 0x17 * 4, 0xdeafbead); p32(gpub, 0x534 * 4, 0xdeafbead);
+	if (c > 11) zapstop = atoi(v[11]);
+	smm = pg(0x10000); pcfg = pg(0x10000); pseq = pg(0x10000); gpub = pg(0x40000); carve = pg(0x1000); memset(carve, 0xaf, 0x1000); p32(gpub, 0x3c46 * 4, 3); p32(gpub, 0xf400 * 4, 1); p32(gpub, 0x16 * 4, 0xdeafbead); p32(gpub, 0x17 * 4, 0xdeafbead); p32(gpub, 0x534 * 4, 0xdeafbead);
 	if (fault == 17) p32(gpub, 0x3c45 * 4, 1);
 	p32(smm, 0x20, 1u << 30 | 0xfu << 9 | 24); p32(smm, 0x24, 2u << 28 | 8); p32(smm, 0x28, 1u << 12 | 1 << 4 | 1);
 	gcc = pg(0x1f0000); cc = pg(0x9000); gmu = pg(0x31000); cxm = pg(0x1000);
