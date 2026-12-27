@@ -39,7 +39,8 @@ The firmware was copied read-only from the phone to `research/m23-gpu/fw`
 
 ## Open questions
 
-- Does Samsung's hypervisor let EL1 touch the GPU and its SMMU?
+- Does Samsung's hypervisor let EL1 touch the GPU block and its SMMU? (GCC, gpucc,
+  GMU and cx_misc are allowed: see stage 1.)
 - Does TrustZone accept the zap load from our kernel?
 - The zap address is not page aligned, unlike the Pixel's.
 - GCC debug/misc offsets still need checking (RPMh levels and speed bin: see stage 0).
@@ -79,7 +80,7 @@ Phone run, 2026-12-27: `stage 0 done`, iOS kept running.
 - No GPU register was touched, so the hypervisor question is still open.
 - Same log: driverkitd is killed repeatedly (signal 9); cause not examined.
 
-## Stage 1 (patch 0095, not yet built or run on the phone)
+## Stage 1 (patch 0095, works on the phone)
 
 - `sweetgpu=2` runs stage 0, then powers the CX side: CX GDSC, GPLL0 votes and
   three GCC branches, GMU clock at 200 MHz, four gpucc branches. Then it reads
@@ -95,3 +96,16 @@ Phone run, 2026-12-27: `stage 0 done`, iOS kept running.
   hypervisor refused the access. That may also reboot the phone.
 - `gpu_test.c` simulates these registers from the vendor drivers. It cannot
   show what the hypervisor allows.
+
+Phone run, 2026-12-27: `stage 1 done`, iOS kept running.
+
+- CX GDSC on (hw_ctrl 0x80001fe0). ddrss_gpu_axi, memnoc_gfx, snoc_dvm_gfx, cxo
+  and cx_gmu report running; GMU clock source set to 200 MHz.
+- GMU registers answer: CM3_SYSRESET 1 (held in reset), SPTPRAC status 0xd4 (GX
+  power and clock off), RPMH_POWER_STATE 0xf.
+- Always-on counter: +21970 around a 1 ms delay, so the GMU block is clocked.
+- ITCM is readable and holds leftover data, not our firmware.
+- gpu_cc_cx_snoc_dvm (0x108c) read 0 before and after the enable write, so that
+  write had no effect. Cause unknown; the stage does not depend on it.
+- GCC_GPU_MISC reads 0; Samsung's kernel sets bits 1:0 there.
+- Not touched yet: GPU block, GX, GPU SMMU, writes to the GMU.
