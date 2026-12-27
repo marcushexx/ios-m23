@@ -25,3 +25,5 @@ int PE_parse_boot_argn(const char *, void *, int);
 int SecureDTLookupEntry(void *, const char *, DTEntry *);
 int SecureDTGetProperty(DTEntry, const char *, void const **, unsigned *);
 int kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *);
+vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);

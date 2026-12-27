@@ -109,3 +109,27 @@ Phone run, 2026-12-27: `stage 1 done`, iOS kept running.
   write had no effect. Cause unknown; the stage does not depend on it.
 - GCC_GPU_MISC reads 0; Samsung's kernel sets bits 1:0 there.
 - Not touched yet: GPU block, GX, GPU SMMU, writes to the GMU.
+
+## Stage 2 (patch 0096, not yet run on the phone)
+
+- `sweetgpu=3` runs stages 0 and 1, then lets the GMU firmware power GX, the
+  drawing part. On the Pixel the core clock never ran when the CPU drove GX, so
+  that route is skipped.
+- `sweetgmu=N` stops after step 2.N; the default 0 only reads:
+  0 survey, 1 GMU memory and an SMMU bank, 2 RSCC/PDC microcode, 3 firmware
+  start, 4 GX rail, 5 HFI messages, 6 GPU held on, 253 MHz vote and first GX reads.
+  One kernel covers all steps; only the boot-args change.
+- Derived from the Pixel's `sweet_gmu.c` and `sweet_smmu.c`
+  (`frokfrdk/ios-sweet` 0100 to 0105, MIT), with its later fixes included.
+- Checked against Samsung's adreno_a6xx_gmu.c, kgsl_gmu.c and kgsl_hfi.c: a619
+  takes the same a615-family paths as a618. Different here: block addresses,
+  chip id 0x06019000, firmware 1.10, clock-counter registers (debugcc-lagoon.c),
+  and the frequency table for speed bin 169 (253 to 800 MHz).
+- xo.lvl is 0x300a0 on this phone (Pixel 0x30090). It and the bus addresses are
+  looked up in cmd-db.
+- The packer needs one more blob: `--blob GPU-GMU-MEM=` 1 MiB of zeros.
+- `gpu_test.c` runs all seven steps against a model GMU and SMMU, and ten
+  injected failures; each stops at the expected step. The model follows the
+  vendor source, so it cannot show what the hypervisor or real firmware does.
+- Risks on the phone: the hypervisor may refuse SMMU stream setup or PDC writes
+  (hang or reboot). Step 4 is the first to change GPU voltage.
