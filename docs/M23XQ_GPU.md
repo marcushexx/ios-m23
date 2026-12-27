@@ -268,7 +268,7 @@ batches of 64 landed (logged batches idle within 10 us), two ring wraps, last
 value 0x5ee723ff, RPTR = WPTR 2059, tripwire page unchanged. Hold: markers
 0x5ee72001..3 at 10, 20 and 30 s, no CP, CP_PROTECT or SMMU fault.
 
-## Stage 5 (patch 0099, not yet run on the phone)
+## Stage 5 (patch 0099; 5.0 passed on the phone, the zap is not loaded yet)
 
 `sweetgpu=6 sweetgmu=6 sweetcp=5 sweetzap=N`: stages 0 to 4 (through 4.5), then
 the zap shader (new `sweet_zap.c`, from the Pixel's patches 0109 and 0110).
@@ -298,3 +298,9 @@ file, as Android does. `sweetzap=N` stops after step 5.N:
 Host test: each `sweetzap` stops where it should; a model TrustZone checks call
 order, arguments, metadata and code, and makes later access fatal; 10 new
 injected failures stop at their step, and a dropped secure write is accepted.
+
+Phone, 2026-12-27, `sweetzap=0`: stage 5 done at 5.0. The secure monitor answers
+our kernel: PAS_INIT_IMAGE, MEM_SETUP and AUTH_AND_RESET are available.
+PAS_IS_SUPPORTED reads 0 for 13, 1, 4, 9 and 18, as on the Pixel. 0xf0d00000 maps
+and reads without a fault (0xffffffff, 0xfffeffff; 5.3 will prove it holds data).
+Metadata copy at 0x10e597000, 0 words differ.
