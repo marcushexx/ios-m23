@@ -363,6 +363,11 @@ CP_PROTECT_CNTL 0xb, the hang-detect count 0x403fffff and the interrupt mask
 free, INTID 332 disabled. No CP or SMMU fault, iOS kept running. The owner chose to
 go straight to `sweetsvc=7` next instead of 3 and 5.
 
+Phone, 2026-12-27, `sweetsvc=7`: **stage 6 done at 6.7**, the user client is registered.
+Fences, indirect buffers and the window work; the buffer self-tests had no bad pixel.
+The hang detectors fired as intended (hardware after 265 ms, software after 2001 ms).
+430 MHz measured 430.002 MHz. No CP or SMMU fault, iOS kept running.
+
 ## Stage 7: the iOS interface on the GPU (written, not built or run yet)
 
 CoreAnimation in backboardd falls back from Metal to OpenGL ES. `libsweeteagl.dylib`
