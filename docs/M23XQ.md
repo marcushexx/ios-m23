@@ -91,3 +91,9 @@ when the FIFO interface is disabled. The driver now drives the four pins as GPIO
 
 Second run (same day, GPIO version, boot image sha256 `f022b1d0...`): touch works on the iOS
 lock screen, as reported by the owner. Not measured: upload time, CPU cost, long runs, sleep.
+
+## Buttons (not yet run on the phone)
+
+`xnu/patches/0093-m23xq-keys.patch`: power and volume-down are the PM6350 PON inputs (same as
+sweet), volume-up is PM6350 GPIO2 (SID 0, peripheral `0xc1`) instead of PM6150L. Reads only.
+Enable with `sweetkeys=1`.
