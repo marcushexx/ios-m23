@@ -223,7 +223,7 @@ Phone run, 2026-12-27: `stage 3 done`, iOS kept running.
 - No fault on bank 0 or bank 4 for 30 s, RBBM_STATUS3 0, GMU alive.
 - Not tested yet: a real table walk by the GPU.
 
-## Stage 4 (patch 0098, not yet run on the phone)
+## Stage 4 (patch 0098; 4.0 to 4.2 passed on the phone, the CP has not run yet)
 
 `sweetgpu=5 sweetgmu=6 sweetcp=N`: stages 0 to 3, then the command processor
 (new `sweet_cp.c`, from the Pixel's patches 0107 and 0108). `sweetcp=N` stops
@@ -249,3 +249,12 @@ after step 4.N:
 
 Host test: each `sweetcp` stops where it should; a model CP checks the
 microcode, ring and packets; 19 injected failures each stop at their step.
+
+Phone, 2026-12-27, `sweetcp=2`: stage 4 done at 4.2, no CP or SMMU fault, iOS
+kept running. Every required 4.1 row and all 4.2 registers read back. Five
+logged rows differ, the same ones with the same values as on the Pixel:
+RBBM_GBIF_HALT and RBBM_NC_MODE_CNTL (0xdeafbead), RBBM_PERFCTR_GPU_BUSY_MASKED
+(0x002f7fff), UCHE_GMEM_RANGE_MAX_LO (0x0017f000), CP_ROQ_THRESHOLDS_2 (0).
+SECVID_TRUST_CNTL is 1 (secure mode). SQE word 0x197. PC_DBG_ECO_CNTL was
+0x00180000 at reset, before we wrote Samsung's 0x00018000; check this first if
+drawing misbehaves later.
