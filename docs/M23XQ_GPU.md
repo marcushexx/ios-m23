@@ -110,7 +110,7 @@ Phone run, 2026-12-27: `stage 1 done`, iOS kept running.
 - GCC_GPU_MISC reads 0; Samsung's kernel sets bits 1:0 there.
 - Not touched yet: GPU block, GX, GPU SMMU, writes to the GMU.
 
-## Stage 2 (patch 0096, not yet run on the phone)
+## Stage 2 (patch 0096, step 0 works on the phone)
 
 - `sweetgpu=3` runs stages 0 and 1, then lets the GMU firmware power GX, the
   drawing part. On the Pixel the core clock never ran when the CPU drove GX, so
@@ -133,3 +133,15 @@ Phone run, 2026-12-27: `stage 1 done`, iOS kept running.
   vendor source, so it cannot show what the hypervisor or real firmware does.
 - Risks on the phone: the hypervisor may refuse SMMU stream setup or PDC writes
   (hang or reboot). Step 4 is the first to change GPU voltage.
+
+Phone run, 2026-12-27, `sweetgmu=0`: `stage 2 done at 2.0`, iOS kept running.
+
+- GPU SMMU is readable and on (sCR0 0x00200626, unmatched streams fault): 5
+  stream-match groups, all free; 5 context banks, all empty; 36-bit output,
+  stage 1 and 4K tables present. No latched fault.
+- GMU held in reset, RSCC idle with the boot firmware's preset addresses, no
+  sequencer code loaded.
+- GPU PDC is readable: ENABLE_PDC 0x100, no sequence or commands yet.
+- GX is off: gx_gdscr 0x00222001, clamp set, PLL0 stopped.
+- GPU-GMU-MEM arrived, 1 MiB at 0x10e4fc000.
+- Reads only, so whether the hypervisor accepts writes here is still open.
