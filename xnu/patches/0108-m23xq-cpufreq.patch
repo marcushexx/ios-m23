@@ -1,0 +1,254 @@
+Subject: [PATCH] m23xq: ask for a fixed CPU clock (sweetcpumhz)
+
+The cores ran at whatever the bootloader left. sweetcpumhz=N asks the clock
+hardware for the fastest small-core level not above N MHz and the matching L3
+level; without it the driver only reports. Based on patches 0086 and 0088 of
+the Pixel 4a port (dipa-studio/ios-sweet, MIT), with the M23's tables.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index df14dde..066b46b 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,7 @@ bsd/dev/sweet_smmu.c			standard
+ bsd/dev/sweet_cp.c			standard
+ bsd/dev/sweet_zap.c			standard
+ bsd/dev/sweet_gsvc.c			standard
++bsd/dev/sweet_cpufreq.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+new file mode 100644
+index 0000000..dadb771
+--- /dev/null
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -0,0 +1,209 @@
++/*
++ * SM7225 (lagoon, Galaxy M23) CPU clocks: ask the OSM hardware for one fixed
++ * performance level. Without this the cores stay at whatever the bootloader
++ * left; nothing else in this kernel scales them.
++ *
++ *   sweetcpumhz=N   small cores: the fastest table row not above N MHz, and
++ *                   the L3 clock the vendor pairs with it. Never lowers a
++ *                   clock. Absent or 0: report only, write nothing.
++ *
++ * From the Pixel 4a port's patches 0086/0088 (dipa-studio/ios-sweet, MIT),
++ * checked against Samsung's qcom-cpufreq-hw.c, devfreq_qcom_fw.c and the
++ * M23 device tree: L3 0x18321000, CPUs 0-5 0x18323000, CPUs 6-7 0x18325800.
++ * Row i at 0x110 + 32 * i: bits 31:30 source (0 = 300 MHz), 18:16 how many
++ * cores may run at it, 7:0 multiplier of 19.2 MHz. A row repeating the
++ * previous frequency ends the table. The hardware changes the PLL and the
++ * voltage itself and its limits block (LMh) still throttles on heat.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void sweet_cpufreq_init(void);
++
++#define OSM_ENABLE              0x000u
++#define OSM_CORE_DCVS_CTRL      0x0bcu
++#define OSM_FREQ_LUT            0x110u
++#define OSM_LUT_ROW             32u
++#define OSM_LUT_ROWS            40u
++#define OSM_PERF_STATE(n)       (0x920u + 4u * (n))
++#define OSM_CYCLES(n)           (0x9c0u + 4u * (n))
++#define OSM_XO_KHZ              19200u
++#define OSM_BOOT_KHZ            300000u
++#define OSM_MONITOR_MS          30000u
++
++enum { OSM_L3, OSM_SMALL, OSM_BIG, OSM_DOMAINS };
++
++static struct osm_domain {
++	const char *name;
++	uint32_t pa;
++	unsigned cores;                 /* 0: the table has no core counts */
++	vm_offset_t base;
++	unsigned khz[OSM_LUT_ROWS], count[OSM_LUT_ROWS], levels;
++} osm[OSM_DOMAINS] = {
++	{ .name = "l3", .pa = 0x18321000u, .cores = 0 },
++	{ .name = "small", .pa = 0x18323000u, .cores = 6 },
++	{ .name = "big", .pa = 0x18325800u, .cores = 2 },
++};
++
++/* Device tree cpu0-cpu-l3-latmon, qcom,core-dev-table: CPU up to, L3 */
++static const unsigned osm_l3_map[][2] = {
++	{ 768000, 300000 }, { 1017600, 556800 }, { 1248000, 806400 },
++	{ 1516800, 940800 }, { 1612800, 1209600 }, { 1804800, 1459200 },
++};
++
++static int osm_sleep_chan;
++
++static uint32_t
++osm_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++osm_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++osm_read_table(struct osm_domain *d)
++{
++	unsigned n = 0;
++	for (; n < OSM_LUT_ROWS; ++n) {
++		uint32_t row = osm_rd(d->base, OSM_FREQ_LUT + OSM_LUT_ROW * n);
++		d->khz[n] = (row >> 30) ? OSM_XO_KHZ * (row & 0xffu) : OSM_BOOT_KHZ;
++		d->count[n] = (row >> 16) & 7u;
++		if (n && d->khz[n] == d->khz[n - 1]) {
++			break;
++		}
++	}
++	d->levels = n;
++}
++
++/* The fastest row that all the domain's cores may use and is not above khz, or -1 */
++static int
++osm_pick(const struct osm_domain *d, unsigned khz)
++{
++	int best = -1;
++	for (unsigned i = 0; i < d->levels; ++i) {
++		if (d->khz[i] <= khz && (d->cores == 0 || d->count[i] == d->cores) &&
++		    (best < 0 || d->khz[i] > d->khz[best])) {
++			best = (int)i;
++		}
++	}
++	return best;
++}
++
++static unsigned
++osm_l3_for(unsigned cpu_khz)
++{
++	unsigned n = sizeof(osm_l3_map) / sizeof(osm_l3_map[0]);
++	for (unsigned i = 0; i < n; ++i) {
++		if (cpu_khz <= osm_l3_map[i][0]) {
++			return osm_l3_map[i][1];
++		}
++	}
++	return osm_l3_map[n - 1][1];
++}
++
++static void
++osm_request(struct osm_domain *d, unsigned khz)
++{
++	int want = osm_pick(d, khz);
++	uint32_t now = osm_rd(d->base, OSM_PERF_STATE(0));
++	if (!(osm_rd(d->base, OSM_ENABLE) & 1u) || want < 0 || now >= d->levels) {
++		printf("SWEET CPUFREQ: %s: left alone (disabled, no such row, or state %u unknown)\n", d->name, now);
++		return;
++	}
++	if (d->khz[now] >= d->khz[want]) {
++		printf("SWEET CPUFREQ: %s: already at %u MHz, not lowered\n", d->name, d->khz[now] / 1000u);
++		return;
++	}
++	/* one request per core only if the hardware is set up that way */
++	unsigned n = d->cores && (osm_rd(d->base, OSM_CORE_DCVS_CTRL) & 1u) ? d->cores : 1u;
++	for (unsigned c = 0; c < n; ++c) {
++		osm_wr(d->base, OSM_PERF_STATE(c), (uint32_t)want);
++	}
++	delay(1000);
++	printf("SWEET CPUFREQ: %s: %u -> %u MHz (row %u -> %d, %u requests), state reads %u\n", d->name,
++	    d->khz[now] / 1000u, d->khz[want] / 1000u, now, want, n, osm_rd(d->base, OSM_PERF_STATE(0)));
++}
++
++static void
++osm_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&osm_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* Requested and counted clock of the small cores: a lower count means throttling (or an idle core 0) */
++static void
++osm_monitor(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	const struct osm_domain *d = &osm[OSM_SMALL];
++	for (;;) {
++		uint32_t c0 = osm_rd(d->base, OSM_CYCLES(0));
++		uint64_t t0 = mach_absolute_time(), ns = 0;
++		osm_sleep_ms(200);
++		uint32_t c1 = osm_rd(d->base, OSM_CYCLES(0));
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		uint32_t st = osm_rd(d->base, OSM_PERF_STATE(0)), l3 = osm_rd(osm[OSM_L3].base, OSM_PERF_STATE(0));
++		printf("SWEET CPUFREQ: small asked %u MHz, core 0 counted %u MHz; l3 asked %u MHz\n",
++		    st < d->levels ? d->khz[st] / 1000u : 0u,
++		    ns ? (unsigned)((uint64_t)(uint32_t)(c1 - c0) * 1000u / ns) : 0u,
++		    l3 < osm[OSM_L3].levels ? osm[OSM_L3].khz[l3] / 1000u : 0u);
++		osm_sleep_ms(OSM_MONITOR_MS);
++	}
++}
++
++void
++sweet_cpufreq_init(void)
++{
++	unsigned mhz = 0;
++	(void)PE_parse_boot_argn("sweetcpumhz", &mhz, sizeof(mhz));
++	for (unsigned i = 0; i < OSM_DOMAINS; ++i) {
++		struct osm_domain *d = &osm[i];
++		d->base = ml_io_map(d->pa, 0x1000);
++		if (!d->base) {
++			printf("SWEET CPUFREQ: %s: mapping failed, nothing changed\n", d->name);
++			return;
++		}
++		osm_read_table(d);
++		uint32_t now = osm_rd(d->base, OSM_PERF_STATE(0));
++		printf("SWEET CPUFREQ: %s enable 0x%x dcvs 0x%x, %u rows, at row %u (%u MHz):", d->name,
++		    osm_rd(d->base, OSM_ENABLE), osm_rd(d->base, OSM_CORE_DCVS_CTRL), d->levels, now,
++		    now < d->levels ? d->khz[now] / 1000u : 0u);
++		for (unsigned r = 0; r < d->levels; ++r) {
++			printf(" %u/%u", d->khz[r] / 1000u, d->count[r]);
++		}
++		printf("\n");
++	}
++	if (mhz != 0 && mhz <= 10000u) {
++		unsigned khz = mhz * 1000u;
++		int row = osm_pick(&osm[OSM_SMALL], khz);
++		osm_request(&osm[OSM_SMALL], khz);
++		if (row >= 0) {
++			osm_request(&osm[OSM_L3], osm_l3_for(osm[OSM_SMALL].khz[row]));
++		}
++	}
++	thread_t thread;
++	if (kernel_thread_start(osm_monitor, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 8af0f8b..84cf64e 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -52,6 +52,7 @@ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
++extern void sweet_cpufreq_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_gpu_init(void);
+ 
+@@ -660,6 +661,7 @@ sweet_ufs_init(void)
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+ 	sweet_keys_init();
+ 	sweet_touch_init();
++	sweet_cpufreq_init();
+ 	sweet_usb_probe();
+ 	sweet_gpu_init();
+ 	return 0;

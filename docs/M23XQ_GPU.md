@@ -463,3 +463,14 @@ backboardd started, no stall). So the stall state is still not captured. In the 
 backboardd used 5.1 to 6.1 s of CPU time per 5 s while scrolling and showed at most about
 19 frames a second in those periods, with an average GPU wait under 2 ms per frame: the CPU
 side limits the speed, not the GPU.
+
+**Third boot of the same image:** no white screen, no stall in the log, again about 19 frames
+a second at most while scrolling with backboardd using a whole core.
+
+`0108-m23xq-cpufreq.patch` sets the CPU clock, which nothing did before. Register layout and
+addresses agree between the Pixel port, Samsung's drivers and the M23 device tree. The
+M23's Linux lists 300 to 1804.8 MHz for CPUs 0-5 and up to 2208 MHz for CPUs 6-7 (not used
+by iOS yet). Boot argument `sweetcpumhz=1517` asks for 1516.8 MHz and L3 940.8 MHz (the
+vendor's pairing). The clock the bootloader leaves is not known yet; the log will show it.
+`shim/m23xq/test/cpufreq_test.c` covers the choices on fake registers. Not built by the
+workflow or run on the phone yet. Heat: only the hardware limiter protects the cores here.
