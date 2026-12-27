@@ -46,7 +46,8 @@ static int fault;       /* 1 GDSC never comes up, 2 cfg_ahb off at start, 3 RCG 
                          * 35 CP_PROTECT write refused, 36 first fence lost, 37 TLBIALL without effect, 38 TLBSTATUS stuck,
                          * 39 one copied pixel wrong, 40 the CP does not resume, 41 565 MHz refused (allowed), 42 430 MHz
                          * refused, 43 GPU hang in the hold, 44 CP_HW_ERROR in the hold, 45 level-1 entry 8 in use,
-                         * 46 GPU interrupt enabled, 47 no hardware hang detect, 48 no contiguous memory */
+                         * 46 GPU interrupt enabled, 47 no hardware hang detect, 48 no contiguous memory,
+                         * 49 GPU stalls 5 s in the hold, then goes on */
 static int level = 1, missing = -1, badrange = -1, stop = 0, cpstop = 0, zapstop = 0, svcstop = 0;
 static uint8_t *hcpu, *hram, *gic; static int perf = 1;
 static uint8_t *carve; static int tz, zapped, unsecure, intr_n; static uint64_t tz_md;
@@ -211,7 +212,7 @@ static uint32_t gr(uint32_t r) { return g32(gpub, r * 4); }
 static uint8_t *gpu_mem(uint64_t a) { check_idmap(); if (a < blob_pa[4] + 0x8a000 || a >= blob_pa[4] + blob_len[4]) die("GPU fetch outside our memory", (uint32_t)a); return ram + (a - RAM_PA); }
 static uint32_t par(uint32_t v) { return !(__builtin_popcount(v) & 1); }
 /* The window: level-1 entry 8, 4 KiB pages, translations cached until TLBIALL */
-static uint64_t tlb[131072]; static int hang_cp, waiting; static uint64_t wait_t0;
+static uint64_t tlb[131072]; static int hang_cp, waiting; static uint64_t wait_t0, slow_t0; static int slowed;
 static uint8_t *gpu_va(uint64_t a, int wr)
 {
 	if (a < 0x200000000ull) return gpu_mem(a);
@@ -295,6 +296,7 @@ static int packet(struct strm *s)
 			if (!p[2] || p[2] >> 20) die("IB size", p[2]);
 			ibs = (struct strm){ p[0] | (uint64_t)p[1] << 32, 0, p[2], 0 }; p32(gpub, 0x928 * 4, p[0]); p32(gpub, 0x929 * 4, p[1]);
 			if ((fault == 43 || fault == 44) && svcstop == 7 && now_ns > 0 && gs_ready) { hang_cp = 1; in_ib = 1; p32(gpub, 0x92a * 4, p[2]); if (fault == 44) set_int(1u << 9); return 0; }
+			if (fault == 49 && svcstop == 7 && gs_ready && !slowed) { slowed = 1; slow_t0 = now_ns; }
 			return in_ib = 1;
 		}
 		if (op == 0x73) {
@@ -331,6 +333,8 @@ static int packet(struct strm *s)
 static void cp_run(void)
 {
 	struct strm rb = { gr(0x800) | (uint64_t)gr(0x801) << 32, gr(0x806), 0, 1 }; uint32_t wp = gr(0x807);
+	if (slow_t0 && now_ns - slow_t0 < 5000000000ull) return;
+	slow_t0 = 0;
 	if (hang_cp || !sqe_on) return;
 	if (gr(0x802) != 0x0800020b) die("ring size", gr(0x802));
 	if (wp >= 4096) die("WPTR", wp);
@@ -343,12 +347,13 @@ static void cp_run(void)
 		} else {
 			if (rb.pos == wp) return;
 			int go = packet(&rb); p32(gpub, 0x806 * 4, rb.pos);
-			if (!go) return;
+			if (!go || slow_t0) return;
 		}
 	}
 }
 static void gpu_tick(void)
 {
+	if (slow_t0) cp_run();
 	if (!waiting) return;
 	if (fault != 47 && wait_t0 && now_ns - wait_t0 > 186000000ull) { set_int(1u << 23); wait_t0 = 0; }
 	cp_run();

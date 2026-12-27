@@ -1,0 +1,90 @@
+Subject: [PATCH] m23xq: watch a stalled GPU for 10 s before stopping it
+
+The service was stopped after 2 s without progress while Settings was being
+scrolled, and the interface stayed white. The next register dump showed the
+ring read pointer one submit further, so the GPU may have been slow and not
+stuck. Once the service is ready, log its state each second from 2 s on,
+note when it goes on by itself, and stop it only after 10 s. The deliberate
+hang of step 6.5 keeps its 2 s limit.
+
+diff --git a/bsd/dev/sweet_gsvc.c b/bsd/dev/sweet_gsvc.c
+index 802d724..089446f 100644
+--- a/bsd/dev/sweet_gsvc.c
++++ b/bsd/dev/sweet_gsvc.c
+@@ -140,6 +140,8 @@ static const uint32_t gs_protect[32] = {
+ #define GS_TIMEOUT_US           1000000u
+ #define GS_WAIT_MS              1000u
+ #define GS_HANG_MS              2000u
++#define GS_KILL_MS              10000u          /* once ready: watched from GS_HANG_MS, given up here */
++#define GS_STALL_LOG_MAX        12u
+ #define GS_POLL_MS              1u
+ #define GS_IDLE_POLL_MS         10u
+ #define GS_FREE_WAIT_MS         2000u
+@@ -837,6 +839,7 @@ gs_poller(void *arg, wait_result_t result)
+ 	(void)arg;
+ 	(void)result;
+ 	uint32_t last_fence = gs_fence[0], last_rptr = 0, last_ib1 = 0, logged = 0;
++	uint32_t stalls = 0, stall_s = 0;       /* stall_s: 0 no stall, else the last second reported */
+ 	for (;;) {
+ 		bool busy = gs_sent != gs_fence[0];
+ 		gpu_sleep_ms(busy ? GS_POLL_MS : GS_IDLE_POLL_MS);
+@@ -874,7 +877,15 @@ gs_poller(void *arg, wait_result_t result)
+ 		uint32_t f = gs_fence[0];
+ 		gs_fence[2] = f;
+ 		uint64_t now = gs_now_us();
++		if (stall_s != 0 && f != last_fence) {
++			if (stalls <= GS_STALL_LOG_MAX) {
++				printf("SWEET GSVC: poller: the GPU went on by itself after about %u s: fence %u sent %u (stall %u)\n",
++				    stall_s, f, gs_sent, stalls);
++			}
++			stall_s = 0;
++		}
+ 		if (gs_sent == f) {
++			last_fence = f;
+ 			gs_progress_us = now;
+ 			continue;
+ 		}
+@@ -884,6 +895,7 @@ gs_poller(void *arg, wait_result_t result)
+ 			last_rptr = rptr;
+ 			last_ib1 = ib1;
+ 			gs_progress_us = now;
++			stall_s = 0;
+ 			continue;
+ 		}
+ 		if (now - gs_progress_us < (uint64_t)GS_HANG_MS * 1000u) {
+@@ -898,9 +910,33 @@ gs_poller(void *arg, wait_result_t result)
+ 			}
+ 			continue;
+ 		}
++		/*
++		 * M23, etap 8 fourth boot: after the 2 s verdict RPTR still moved
++		 * on by one submit, so the GPU may only have been slow. Once the
++		 * service is ready, report the state each second and give up later.
++		 * Reads only: nothing is halted before GS_KILL_MS.
++		 */
++		uint32_t stall_ms = (uint32_t)((now - gs_progress_us) / 1000u);
++		if (gs_ready && stall_ms < GS_KILL_MS) {
++			if (stall_s == 0) {
++				stalls += 1u;
++				if (stalls <= GS_STALL_LOG_MAX) {
++					gs_dump("no progress for 2 s, still waiting");
++				}
++			}
++			if (stall_ms / 1000u != stall_s) {
++				stall_s = stall_ms / 1000u;
++				if (stalls <= GS_STALL_LOG_MAX) {
++					printf("SWEET GSVC: poller: stall %u, %u s: fence %u sent %u RPTR %u RBBM_STATUS 0x%08x "
++					    "IB1 0x%08x/%#x IB2 0x%08x/%#x\n", stalls, stall_s, f, gs_sent, rptr, gs_rd(GS_RBBM_STATUS),
++					    gs_rd(GS_CP_IB1_BASE), ib1, gs_rd(GS_CP_IB2_BASE), gs_rd(GS_CP_IB2_REM_SIZE));
++				}
++			}
++			continue;
++		}
+ 		printf("SWEET GSVC: poller: hang detected: fence %u sent %u, RPTR %u, IB1_REM_SIZE %#x unchanged for %u ms\n",
+-		    f, gs_sent, rptr, ib1, GS_HANG_MS);
+-		gs_kill("GPU hang (no progress for 2 s)");
++		    f, gs_sent, rptr, ib1, stall_ms);
++		gs_kill("GPU hang (no progress)");
+ 		return;
+ 	}
+ }

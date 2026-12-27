@@ -438,3 +438,20 @@ faults seen by the owner:
   The next image uses `sweetfb_hz=60`.
 
 The two home screen widgets show only "Waiting...", cause not looked into.
+
+**Fourth boot, 2026-12-28 (with 0106, `sweetfb_hz=60`): icons are right, then the GPU
+stalled.** The log confirms the icon cause: 180x180 images come with 720-byte rows, now
+copied to 736. Scrolling was only slightly faster (owner's impression).
+
+While Settings was scrolled, the poller saw no progress for 2 s (fence 2440 of 2444) and
+stopped the service for good; backboardd then crashed on every start and the screen stayed
+white. No SMMU fault, no CP error. RBBM_STATUS 0x00e51df5: shader and render blocks busy.
+RPTR was 3308 at the verdict and 3323 (= WPTR) in the dump after the SQE was halted. So the
+GPU may have been slow rather than stuck; the cause is not known. Voltage for 565 MHz
+and the start-up registers match the vendor sources. The kernel does not vote for memory
+bandwidth for the GPU, which may slow it down; not measured.
+
+`0107-m23xq-gpu-stall-watch.patch` watches for 10 s and logs the state each second. The
+host test covers a stall that ends (fault 49) and a real hang (43). It does not fix a real
+hang. The next image also turns off two library diagnostics (`SWEETEAGL_STRIPE=0`,
+`SWEETEAGL_TEXCHECK=0`), which read images back and log draws during scrolling.
