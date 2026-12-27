@@ -315,3 +315,44 @@ Phone, 2026-12-27, `sweetzap=6`: **stage 5 passed.** CP_SET_SECURE_MODE 0 did no
 hang the CP (RPTR = WPTR 2069). The GPU's 18 DRAM writes landed within 10 us per
 submission with 0 of 1024 words wrong, and the 30 s hold was clean: no CP,
 CP_PROTECT or SMMU fault. The same results as the Pixel's G5c.
+
+## Stage 6 (patches 0100 and 0101; not yet run on the phone)
+
+`sweetgpu=7 sweetgmu=6 sweetcp=5 sweetzap=5 sweetsvc=N`: stages 0 to 5 (through
+5.5), then the kernel GPU service (new `sweet_gsvc.c`, from the Pixel's patches
+0111 and 0111b). It needs `sweetzap` 5 or 6. `sweetsvc=N` stops after step 6.N:
+
+| Step | What |
+|---|---|
+| 6.0 | register reads, fence page, IB pool, window page tables, two test buffers |
+| 6.1 | CP_PROTECT table, interrupt mask, hang-detect count |
+| 6.2 | fences (CACHE_FLUSH_TS), the poller thread |
+| 6.3 | indirect buffers; a 64 MiB GPU address window at 8 GiB, remap with TLBIALL |
+| 6.4 | 64x64 clear and copy through the service's C API |
+| 6.5 | the CP waits on purpose: software and hardware hang detection, then release |
+| 6.6 | 430 MHz, then 565 MHz, a self-test at each |
+| 6.7 | "service ready", the self-test every 10 s for 60 s, SweetGPU published |
+
+Different from the Pixel:
+
+- RBBM_INTERFACE_HANG_INT_CNTL 0x403fffff, not 0x401fffff: mainline's a619 branch
+  and Samsung's hang_detect_cycles agree on 0x3fffff.
+- Chip id 0x06010900; start clock 253 MHz; the clock steps are perf 3 and 4 of this
+  phone's table (430 and 565 MHz). The step to 565 MHz may be refused; 430 may not.
+- CP_PROTECT is the same a630_protect table; mainline uses it for a619 too.
+- GPU interrupt SPI 300, as on the Pixel. It stays disabled at the GIC; we poll.
+
+Patch 0101 is the user client (`SweetGPU.cpp`, the Pixel's 0112 with its fixes b, c
+and d): buffers, IOSurface import, submit, wait, info, report. It appears only after
+6.7 passed. **Debug interface:** only root can open it, because whoever can submit
+can read and write all memory through the GPU. `tools/sweetgpu/sweetgpu-test.c` is
+its test program; nothing installs it yet.
+
+Planned boots, as on the Pixel: `sweetsvc=1`, then 3, 5, 7.
+
+Host test (`gpu_test.c`; patch 0100 only): every `sweetsvc` stops where it should.
+The model runs the ring and indirect buffers packet by packet, walks the window's
+page tables with a TLB that only TLBIALL clears, keeps CPU cache and DRAM apart for
+the test buffers, enforces CP_PROTECT and runs the poller on simulated time. 14 new
+injected failures: 13 stop at their step, a refused 565 MHz is accepted. Patch 0101
+has not been compiled here; the kernel build will be its first check.
