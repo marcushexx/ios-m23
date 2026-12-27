@@ -110,7 +110,7 @@ Phone run, 2026-12-27: `stage 1 done`, iOS kept running.
 - GCC_GPU_MISC reads 0; Samsung's kernel sets bits 1:0 there.
 - Not touched yet: GPU block, GX, GPU SMMU, writes to the GMU.
 
-## Stage 2 (patch 0096, steps 0 and 1 work on the phone)
+## Stage 2 (patch 0096, steps 0 to 2 work on the phone)
 
 - `sweetgpu=3` runs stages 0 and 1, then lets the GMU firmware power GX, the
   drawing part. On the Pixel the core clock never ran when the CPU drove GX, so
@@ -152,3 +152,11 @@ Phone run, 2026-12-27, `sweetgmu=1`: `stage 2 done at 2.1`, iOS kept running.
   context bank 4 read back as written, no fault latched.
 - All six GMU regions are mapped; the tables fill their 0x6000 bytes exactly.
 - The GMU itself has not used the mapping yet.
+
+Phone run, 2026-12-27, `sweetgmu=2`: `stage 2 done at 2.2`, iOS kept running.
+
+- RSCC and PDC accept writes; the sequencer code and TCS commands read back.
+- Two known exceptions, the same as on the Pixel: the three HIDDEN_TCS_CMDn_ADDR
+  registers keep the boot firmware's values, and the message id's low byte
+  reads 0 (0x10100 for 0x10108). Both are accepted.
+- PDC enabled (0x80000001). Nothing has triggered the sequences yet.
