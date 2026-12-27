@@ -69,7 +69,7 @@ MPIDRs, CPU_ON trapped by an EL2 stub) all six cores come up and userspace runs.
 lock screen after about 2 minutes, against up to about 20 with cpus=1. The first boot also did one-time setup, so
 not all of the gain is necessarily from the cores.
 
-## Touch (in progress)
+## Touch (works)
 
 `xnu/patches/0092-m23xq-novatek-touch.patch` adds `bsd/dev/sweet_nvt.c`: the Novatek
 NT36672C, SPI over plain GPIO, polled every 8 ms, enabled by `sweettouch=2`, started
@@ -88,3 +88,6 @@ clock is hardware gated (bit 1), so "off" is normal while the bus is idle. The c
 but fixing it alone would not have helped: under TWRP all traffic goes through GPI DMA (over a
 thousand `gpi_dma800000` interrupts, none from `spi_geni`), which the vendor driver only uses
 when the FIFO interface is disabled. The driver now drives the four pins as GPIO instead.
+
+Second run (same day, GPIO version, boot image sha256 `f022b1d0...`): touch works on the iOS
+lock screen, as reported by the owner. Not measured: upload time, CPU cost, long runs, sleep.
