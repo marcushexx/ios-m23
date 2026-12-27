@@ -1,0 +1,57 @@
+# GPU on the M23: comparison and plan
+
+Paper study, 2026-12-27. No GPU code has been written or run on the M23.
+Results of the other two projects are their authors' own reports.
+
+## Sources
+
+- `frokfrdk/ios-sweet`, branch `sunfish` at d0750fb (Pixel 4a, Adreno 618, MIT):
+  staged kernel driver (patches 0094-0121), UI through OpenGL ES on Mesa.
+- `limonetexd/ios-sweet`, branch `gpu` at b06900a (Redmi Note 10 Pro, Adreno 618,
+  MIT): Metal plug-in, partially working and slow by its own README.
+- Samsung's sm7225 kernel source and the M23's own device tree.
+
+## Pixel 4a against M23
+
+| | Pixel 4a | M23 |
+|---|---|---|
+| GPU, chip id | Adreno 618, 0x06010800 | Adreno 619, 0x06010900 |
+| GPU base | 0x05000000 | 0x03d00000 |
+| GMU / SMMU / GPUCC / CX misc | base + 0x6a000 / 0x40000 / 0x90000 / 0x9e000 | same offsets |
+| PDC cfg / seq | 0x0b290000 / 0x0b490000 | same |
+| SMMU stream ids (user, secure, GMU) | 0, 2, 4/5 | same |
+| GMEM | 512 KiB | 512 KiB |
+| GMU firmware | a618_gmu.bin | a619_gmu.bin (32768 bytes) |
+| SQE firmware | a630_sqe.fw | a630_sqe.fw (32264 bytes) |
+| Zap firmware, PAS id | a615_zap, 13 | a615_zap, 13 |
+| Zap memory | 0x97715000 | 0x8b715400, size 0x2000 |
+| GCC cfg_ahb / memnoc / snoc_dvm / ddrss axi | 0x71004 / 0x7100c / 0x71018 / 0x4452c | 0x45004 / 0x4500c / 0x45014 / 0x2d038 |
+| GPLL0 votes | 0x52004 bits 15, 16 | 0x52008 bits 7, 8 |
+| GPU PLL0 L / alpha | 0x12 / 0xc000 | 0x1a / 0x5aaa |
+| Lowest GPU clock | 180 MHz | 253 MHz |
+
+In Samsung's driver the 618 and 619 core entries differ only in the revision,
+the GMU minor version (7 against 10) and the GMU firmware name.
+
+The firmware was copied read-only from the phone to `research/m23-gpu/fw`
+(gitignored, proprietary). SHA-256 of all six files matches the phone.
+
+## Open questions
+
+- Does Samsung's hypervisor let EL1 touch the GPU and its SMMU?
+- Does TrustZone accept the zap load from our kernel?
+- The zap address is not page aligned, unlike the Pixel's.
+- RPMh levels, speed bin and GCC debug/misc offsets still need checking.
+- Whether the Pixel's GPU memory map fits the M23 RAM layout.
+
+## Order of work
+
+0. Firmware delivery and log only; no GPU register access.
+1. GPU clocks and always-on side, register reads.
+2. GMU firmware powers the GPU.
+3. SMMU. 4. Command processor. 5. Zap shader.
+6. Kernel service and user client.
+7. OpenGL ES through Mesa in backboardd (changes the iOS root).
+8. Metal, only after 7 works.
+
+Each stage is behind the boot-arg `sweetgpu=N`; without it the GPU is untouched.
