@@ -362,3 +362,37 @@ CP_PROTECT_CNTL 0xb, the hang-detect count 0x403fffff and the interrupt mask
 0x03d0e242 read back as written; the marker after them landed. Level-1 entry 8 was
 free, INTID 332 disabled. No CP or SMMU fault, iOS kept running. The owner chose to
 go straight to `sweetsvc=7` next instead of 3 and 5.
+
+## Stage 7: the iOS interface on the GPU (written, not built or run yet)
+
+CoreAnimation in backboardd falls back from Metal to OpenGL ES. `libsweeteagl.dylib`
+(Mesa's freedreno plus an EAGLContext stand-in, `tools/sweetgl`) serves that through
+the SweetGPU user client. All of it comes from `frokfrdk/ios-sweet`, branch `sunfish`
+(MIT), where it works on a Pixel 4a.
+
+- 0102 (Pixel 0092 and 0114): `sweetenv=name:VAR=VAL` adds an environment variable to
+  one program, the AMFI answers dyld needs to honour it, and an `IOAcceleratorES`
+  stand-in (`sweetaccel=1`). The AMFI state answer also affects installd.
+- 0103 (Pixel 0117, 0118, 0121 and the wait from 0119): a 512 MiB window, 4096 buffers
+  of up to 32 MiB, `sweetgpuuser=<name>` lets one named program in besides root,
+  `sweetgpupause`, `sweetsvchold`. Ours: a shortened pause also skips the 60 s and 30 s
+  monitors, so the service is up about 4 s after the probe starts (simulated).
+- 0104 (Pixel 0119 and 0120, rewritten for our framebuffer, which has no MDP scaler):
+  wait for the GPU and drop stale CPU cache lines before copying a frame, and hold the
+  next swap until the previous frame is copied. Off with `sweetfb_gpusync=0` and
+  `sweetfb_swapwait=0`; does nothing until the GPU service is up.
+
+**Security:** with `sweetgpuuser=backboardd`, backboardd can reach all memory through the
+GPU. A process name is not an identity check. For experiments only.
+
+Boot arguments planned for the phone, on top of stage 6's:
+`sweetgpudelay=10 sweetgpupause=100 sweetsvchold=0 sweetgpuuser=backboardd sweetaccel=1
+sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/libsweeteagl.dylib`
+
+The library has to be put in /usr/lib of the iOS root (`tools/sweetgpu-root.py`). Without
+the boot arguments nothing loads it, so an older boot image undoes this stage.
+
+Host tests: `gpu_test.c` passes as before with the larger window, whose page tables now
+sit in XNU memory. sweetdrm's own test passes on Linux with the 619 ids (address and
+undefined-behaviour checks on). 0102, 0104, SweetGPU.cpp and the libraries have only
+been checked to apply, not compiled.

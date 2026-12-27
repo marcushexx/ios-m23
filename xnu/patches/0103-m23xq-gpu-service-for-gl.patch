@@ -1,0 +1,421 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 46f1fce..4a50847 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -178,6 +178,7 @@ static int gpu_level, gpu_gmu_stop, gpu_gmu_rsc, gpu_cp_stop, gpu_zap_stop, gpu_
+ static vm_offset_t gpu_meas_gcc, gpu_meas_cc, gpu_l1_va;       /* for stage 6 */
+ static uint64_t gpu_l1_pa;
+ static uint32_t gpu_delay_s = SWEET_GPU_DELAY_S;
++static uint32_t gpu_pause_ms = SWEET_GPU_PAUSE_MS;
+ static int gpu_sleep_chan;
+ 
+ void
+@@ -189,12 +190,19 @@ gpu_sleep_ms(unsigned ms)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+-/* Log what comes next, then give the persistent log time to reach the disk. */
++/*
++ * Log what comes next, then give the persistent log time to reach the disk.
++ * sweetgpupause=<ms> shortens the wait once the stages
++ * are known to pass, so the service is up before backboardd gives up on it;
++ * the 60 s and 30 s monitors of stages 2 and 3 are then skipped too.
++ */
+ void
+ gpu_pause(const char *next)
+ {
+-	printf("SWEET GPU: next: %s (in %u ms)\n", next, SWEET_GPU_PAUSE_MS);
+-	gpu_sleep_ms(SWEET_GPU_PAUSE_MS);
++	printf("SWEET GPU: next: %s (in %u ms)\n", next, gpu_pause_ms);
++	if (gpu_pause_ms) {
++		gpu_sleep_ms(gpu_pause_ms);
++	}
+ }
+ 
+ /* Blob bytes are in RAM; read words without assuming alignment. */
+@@ -802,7 +810,7 @@ gpu_stage2(vm_offset_t gcc, vm_offset_t cc, vm_offset_t gmu, int bin)
+ 			gpu_gx_reads(gpu, gmu);
+ 		}
+ 		ok = ok && runs;
+-		for (unsigned s = 10; s <= 60; s += 10) {
++		for (unsigned s = 10; s <= (gpu_pause_ms < SWEET_GPU_PAUSE_MS ? 0u : 60u); s += 10) {
+ 			gpu_sleep_ms(10000);
+ 			char when[24];
+ 			snprintf(when, sizeof(when), "monitor %u s", s);
+@@ -861,7 +869,11 @@ gpu_stage3(vm_offset_t gpu, int *cbp)
+ 	printf("SWEET GPU:   RBBM_STATUS 0x%08x RBBM_STATUS3 0x%08x (%s)\n", gpu_rd(gpu, REG_A6XX_RBBM_STATUS * 4u), st3,
+ 	    stalled ? "STALLED on an SMMU fault" : "not stalled");
+ 	ok = ok && !stalled;
+-	for (unsigned s = 10; s <= 30; s += 10) {
++	if (gpu_pause_ms < SWEET_GPU_PAUSE_MS) {
++		gpu_sleep_ms(1000);
++		ok = sweet_smmu_faults(cb, "stage 3, short check") == 0 && ok;
++	}
++	for (unsigned s = 10; s <= (gpu_pause_ms < SWEET_GPU_PAUSE_MS ? 0u : 30u); s += 10) {
+ 		gpu_sleep_ms(10000);
+ 		char when[32];
+ 		snprintf(when, sizeof(when), "stage 3 monitor %u s", s);
+@@ -938,6 +950,10 @@ sweet_gpu_init(void)
+ 	if (gpu_delay_s > 600) {
+ 		gpu_delay_s = SWEET_GPU_DELAY_S;
+ 	}
++	(void)PE_parse_boot_argn("sweetgpupause", &gpu_pause_ms, sizeof(gpu_pause_ms));
++	if (gpu_pause_ms > SWEET_GPU_PAUSE_MS) {
++		gpu_pause_ms = SWEET_GPU_PAUSE_MS;
++	}
+ 	(void)PE_parse_boot_argn("sweetgmu", &gpu_gmu_stop, sizeof(gpu_gmu_stop));
+ 	if (gpu_gmu_stop < 0 || gpu_gmu_stop > 6) {
+ 		gpu_gmu_stop = 0;
+@@ -958,7 +974,8 @@ sweet_gpu_init(void)
+ 	thread_t thread;
+ 	if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+-		printf("SWEET GPU: probe thread starts %u s after boot\n", gpu_delay_s);
++		printf("SWEET GPU: probe thread starts %u s after boot; %u ms pauses between steps\n", gpu_delay_s,
++		    gpu_pause_ms);
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_gpu_internal.h b/bsd/dev/sweet_gpu_internal.h
+index a40499e..967e520 100644
+--- a/bsd/dev/sweet_gpu_internal.h
++++ b/bsd/dev/sweet_gpu_internal.h
+@@ -144,6 +144,8 @@ int sweet_gsvc_bo_sync(uint32_t handle);
+ int sweet_gsvc_submit(const struct sweet_gsvc_ib *ibs, unsigned n, uint32_t *seq);
+ int sweet_gsvc_wait(uint32_t seq, uint32_t timeout_ms);
+ void sweet_gsvc_info(struct sweet_gsvc_info *info);
++/* For the framebuffer: wait until everything submitted so far has retired; ENXIO when the service is not up */
++int sweet_gsvc_wait_idle(uint32_t timeout_ms);
+ /* iokit/Kernel/arm/SweetGPU.cpp: publish the user client once the service is ready */
+ void sweet_gpu_uc_publish(void);
+ 
+diff --git a/bsd/dev/sweet_gsvc.c b/bsd/dev/sweet_gsvc.c
+index 8321c48..802d724 100644
+--- a/bsd/dev/sweet_gsvc.c
++++ b/bsd/dev/sweet_gsvc.c
+@@ -46,6 +46,7 @@
+ #include "sweet_gpu_internal.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+ /* a6xx registers, dword offsets from GPU_PA (a6xx.xml) */
+@@ -111,15 +112,25 @@ static const uint32_t gs_protect[32] = {
+ #define GS_IB_BYTES             0x1000u
+ #define GS_IB_DWORDS            (GS_IB_BYTES / 4u)
+ #define GS_IB_SLOTS             16u
+-#define GS_L3_TABLES            32u
++/*
++ * 0117 (plan 7.7): CA's three 5.9 MB display surfaces, its layer textures and
++ * Mesa's own BOs did not look like fitting 64 MiB and 64 BOs. 64 L3 tables
++ * (256 KiB) still fit the 0x55000 bytes of GPU-GMU-MEM left after the IB pool
++ * and the L2 table (G6o: L3s at +0xab000 of the 1 MiB blob).
++ * 0118: G7c filled those 128 MiB (7 MiB textures refused with 14 MiB free in
++ * pieces). 256 tables (1 MiB, 512 MiB of window) now come from contiguous XNU
++ * memory mapped uncached like GPU-GMU-MEM; the 64 there stay the fallback.
++ */
++#define GS_L3_TABLES            256u
++#define GS_L3_GMU               64u
+ #define GS_WIN_BASE             0x200000000ull  /* GPU VA 8 GiB, level-1 entry 8 */
+ #define GS_WIN_L1               8u
+-#define GS_WIN_PAGES            (GS_L3_TABLES * 512u)   /* 64 MiB */
++#define GS_WIN_PAGES            (GS_L3_TABLES * 512u)   /* 512 MiB at most; gs_win_pages is what is mapped */
+ #define GS_PTE_TABLE            3ull
+ #define GS_PTE_PAGE_RW          0xe43ull        /* page, AP read/write, outer shareable, AF, nG, MAIR attr 0 */
+ #define GS_PTE_ADDR_MASK        0x0000fffffffff000ull
+-#define GS_MAX_BO               64u
+-#define GS_BO_MAX_BYTES         (16u << 20)
++#define GS_MAX_BO               4096u           /* G6u: Mesa in backboardd filled 512 */
++#define GS_BO_MAX_BYTES         (32u << 20)     /* G6w: CA asked for a 2216x2216 RGBA texture, 20 MiB */
+ #define GS_MAX_IBS              16u
+ #define GS_SCRATCH_WORDS        1024u
+ #define GS_GICD_PA              0x17a00000u
+@@ -183,6 +194,7 @@ static volatile uint32_t gs_hw_hang_n;          /* RBBM_HANG_DETECT latches seen
+ static bool gs_ready, gs_window, gs_latches;
+ static uint32_t gs_cur_khz = 253000u, gs_max_khz = 253000u;
+ static uint32_t gs_win_used[GS_WIN_PAGES / 32u];        /* 1 = window page in use */
++static uint32_t gs_win_pages = GS_WIN_PAGES;            /* pages with an L3 table behind them */
+ static struct gs_bo gs_bos[GS_MAX_BO];
+ 
+ /* Test buffers from 6.0, used raw in 6.3 */
+@@ -539,7 +551,12 @@ static int
+ gs_win_alloc(uint32_t n)
+ {
+ 	uint32_t run = 0;
+-	for (uint32_t p = 0; p < GS_WIN_PAGES; ++p) {
++	for (uint32_t p = 0; p < gs_win_pages; ++p) {
++		if (p % 32u == 0 && gs_win_used[p / 32u] == 0xffffffffu) {
++			run = 0;
++			p += 31u;
++			continue;
++		}
+ 		run = gs_win_busy(p) ? 0 : run + 1u;
+ 		if (run == n) {
+ 			gs_win_mark(p + 1u - n, n, true);
+@@ -553,8 +570,8 @@ static uint32_t
+ gs_win_count(void)
+ {
+ 	uint32_t n = 0;
+-	for (uint32_t p = 0; p < GS_WIN_PAGES; ++p) {
+-		n += gs_win_busy(p);
++	for (uint32_t w = 0; w < gs_win_pages / 32u; ++w) {
++		n += (uint32_t)__builtin_popcount(gs_win_used[w]);
+ 	}
+ 	return n;
+ }
+@@ -650,10 +667,25 @@ gs_survey(void)
+ 		return false;
+ 	}
+ 	gs_l2 = (volatile uint64_t *)v;
+-	if (!gs_carve(GS_L3_TABLES * GS_PAGE, &v, &gs_l3_pa, "window L3s")) {
+-		return false;
++	/* 0118: zeroed and cleaned to PoC by gs_kalloc, then written only through the uncached mapping */
++	vm_offset_t l3k = gs_kalloc(GS_L3_TABLES * GS_PAGE, &gs_l3_pa);
++	vm_offset_t l3u = l3k ? ml_io_map_wcomb((vm_offset_t)gs_l3_pa, GS_L3_TABLES * GS_PAGE) : 0;
++	if (l3u) {
++		gs_l3 = (volatile uint64_t *)l3u;
++		printf("SWEET GSVC:   %-12s pa/iova %#llx, %#x bytes, XNU memory mapped uncached\n", "window L3s", gs_l3_pa,
++		    GS_L3_TABLES * GS_PAGE);
++	} else {
++		if (l3k) {
++			kmem_free(kernel_map, l3k, GS_L3_TABLES * GS_PAGE);
++		}
++		printf("SWEET GSVC:   no contiguous XNU memory for %u L3 tables: %u in GPU-GMU-MEM\n", GS_L3_TABLES,
++		    GS_L3_GMU);
++		if (!gs_carve(GS_L3_GMU * GS_PAGE, &v, &gs_l3_pa, "window L3s")) {
++			return false;
++		}
++		gs_l3 = (volatile uint64_t *)v;
++		gs_win_pages = GS_L3_GMU * 512u;
+ 	}
+-	gs_l3 = (volatile uint64_t *)v;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 
+ 	gs_tbuf_size = gs_round(4u * GS_PAGE);
+@@ -936,14 +968,14 @@ gs_ibs(void)
+ 
+ 	/* The window */
+ 	gpu_pause("6.3 level-1 entry 8 -> the window's level-2 table, then bank 0 TLBIALL");
+-	for (unsigned t = 0; t < GS_L3_TABLES; ++t) {
++	for (unsigned t = 0; t < gs_win_pages / 512u; ++t) {
+ 		gs_l2[t] = (gs_l3_pa + (uint64_t)t * GS_PAGE) | GS_PTE_TABLE;
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	gs_l1[GS_WIN_L1] = gs_l2_pa | GS_PTE_TABLE;
+ 	ok = gs_tlbi("6.3 window on");
+ 	printf("SWEET GSVC:   level-1 entry %u = 0x%016llx: GPU VA %#llx..%#llx, %u pages\n", GS_WIN_L1, gs_l1[GS_WIN_L1],
+-	    GS_WIN_BASE, gs_win_va(GS_WIN_PAGES) - 1u, GS_WIN_PAGES);
++	    GS_WIN_BASE, gs_win_va(gs_win_pages) - 1u, gs_win_pages);
+ 	gs_window = ok;
+ 
+ 	volatile uint32_t *tb = (volatile uint32_t *)gs_tbuf, *sp = (volatile uint32_t *)gs_tspare;
+@@ -1179,6 +1211,16 @@ sweet_gsvc_wait(uint32_t seq, uint32_t timeout_ms)
+ 	return gs_wait_seq(seq, timeout_ms);
+ }
+ 
++/* For the framebuffer, before the CPU reads a surface the GPU may still be drawing */
++int
++sweet_gsvc_wait_idle(uint32_t timeout_ms)
++{
++	if (!gs_ready || gs_dead) {
++		return ENXIO;
++	}
++	return gs_wait_seq(gs_sent, timeout_ms);
++}
++
+ void
+ sweet_gsvc_info(struct sweet_gsvc_info *info)
+ {
+@@ -1186,7 +1228,7 @@ sweet_gsvc_info(struct sweet_gsvc_info *info)
+ 		.chip_id = GS_CHIP_ID, .gmem_size = GS_GMEM_SIZE, .gmem_base = GS_GMEM_BASE,
+ 		.cur_khz = gs_cur_khz, .max_khz = gs_max_khz, .last_retired = gs_fence ? gs_fence[0] : 0,
+ 		.flags = (gs_ready ? SWEET_GSVC_READY : 0u) | (gs_dead ? SWEET_GSVC_DEAD : 0u),
+-		.fence_pa = gs_fence_pa, .window_base = GS_WIN_BASE, .window_size = (uint64_t)GS_WIN_PAGES * GS_PAGE,
++		.fence_pa = gs_fence_pa, .window_base = GS_WIN_BASE, .window_size = (uint64_t)gs_win_pages * GS_PAGE,
+ 	};
+ }
+ 
+@@ -1429,7 +1471,11 @@ gs_clocks(void)
+ 	return gs_clean("6.6");
+ }
+ 
+-/* 6.7: service ready, then the self-test every 10 s for 60 s */
++/*
++ * 6.7: service ready, then the self-test every 10 s for 60 s. sweetsvchold=<s>
++ * shortens the hold (whole 10 s rounds, 0 = none), so the
++ * user client is published before backboardd stops waiting for it.
++ */
+ static bool
+ gs_hold(void)
+ {
+@@ -1439,9 +1485,12 @@ gs_hold(void)
+ 	printf("SWEET GSVC: service ready: chip_id 0x%08x gmem_size %#x gmem_base %#x cur %u kHz max %u kHz fence pa %#llx "
+ 	    "window %#llx + %#llx\n", in.chip_id, in.gmem_size, in.gmem_base, in.cur_khz, in.max_khz, in.fence_pa,
+ 	    in.window_base, in.window_size);
+-	printf("SWEET GSVC: 6.7 hold: the self-test through the C API every 10 s for 60 s\n");
++	unsigned hold = 60;
++	(void)PE_parse_boot_argn("sweetsvchold", &hold, sizeof(hold));
++	hold = hold > 60u ? 60u : hold - hold % 10u;
++	printf("SWEET GSVC: 6.7 hold: the self-test through the C API every 10 s for %u s\n", hold);
+ 	bool ok = true;
+-	for (unsigned s = 10; s <= 60u; s += 10u) {
++	for (unsigned s = 10; s <= hold; s += 10u) {
+ 		gpu_sleep_ms(10000);
+ 		char when[24];
+ 		snprintf(when, sizeof(when), "6.7 hold %u s", s);
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 1bc777f..5018d52 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -6,7 +6,8 @@
+  * The service is published (IOResources "SweetGPUReady") once stage 6.7
+  * passed; IOServiceMatching("SweetGPU") then finds it. Only root may open
+  * it: user IBs run in SMMU bank 0, which maps all DRAM 1:1, so a client can
+- * read and write any physical memory through the GPU.
++ * read and write any physical memory through the GPU. sweetgpuuser=<name>
++ * (0117) also admits the process of that name, for backboardd's GL shim.
+  *
+  *   sel 10  bo new: scalar [size, flags 0] -> [handle, gpu_va, user_va]
+  *           wired pages, cacheable in the task like an import (the GPU side
+@@ -18,7 +19,10 @@
+  *           invalidated to PoC before each submit and after each successful
+  *           wait of this client
+  *   sel 13  submit: struct sweet_gpu_submit -> scalar [seqno]; each IB
+- *           must lie inside a BO of this client
++ *           must lie inside a BO of this client. flags (ABI 2, 0121):
++ *           SWEET_GPU_SUBMIT_CLEAN says the client itself cleaned to PoC
++ *           every BO of the submit the CPU may have written, so the kernel
++ *           skips its clean of all the client's BOs; other bits are refused
+  *   sel 14  wait: scalar [seqno, timeout_ms]; kIOReturnTimeout, or
+  *           kIOReturnNotResponding once the service is dead
+  *   sel 15  info: struct sweet_gpu_info out; the fence page is mapped
+@@ -26,7 +30,7 @@
+  *   sel 16  report: struct in, a line of text (at most 192 bytes) that the
+  *           kernel logs as "SWEET GPUUC: report from <proc>: <text>", for
+  *           tools whose stdout is not in the persistent log (0112d); the first
+- *           64 per client are logged, the rest are dropped
++ *           256 per client (64 before 0117) are logged, the rest are dropped
+  *
+  * Other selectors return kIOReturnUnsupported (logged once each). Closing
+  * waits for this client's last seqno (2 s cap), then frees its BOs. A BO
+@@ -71,10 +75,11 @@ void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ }
+ 
+ /* The user ABI; tools/sweetgpu/sweetgpu-test.c has the same layouts */
+-#define SWEET_GPU_ABI           1u
++#define SWEET_GPU_ABI           2u      /* 0121: submit flags */
+ #define SWEET_GPU_MAX_IBS       16u
++#define SWEET_GPU_SUBMIT_CLEAN  1u
+ struct sweet_gpu_submit {
+-	uint32_t count, reserved;
++	uint32_t count, flags;
+ 	struct sweet_gsvc_ib ib[SWEET_GPU_MAX_IBS];
+ };
+ struct sweet_gpu_info {
+@@ -96,13 +101,13 @@ enum {
+ };
+ 
+ #define SWEET_GPU_PAGE          4096u           /* GPU pages; XNU's are 16 KiB */
+-#define SWEET_GPU_BO_MAX        (16u << 20)
+-#define SWEET_GPU_CLIENT_BOS    64u
++#define SWEET_GPU_BO_MAX        (32u << 20)     /* the service's GS_BO_MAX_BYTES */
++#define SWEET_GPU_CLIENT_BOS    4096u           /* 0117: Mesa in backboardd; the service's GS_MAX_BO */
+ #define SWEET_GPU_WAIT_MAX_MS   10000u
+ #define SWEET_GPU_CLOSE_WAIT_MS 2000u
+ #define SWEET_GPU_UC_PAUSE_MS   2000u
+ #define SWEET_GPU_REPORT_MAX    192u
+-#define SWEET_GPU_REPORT_LINES  64u
++#define SWEET_GPU_REPORT_LINES  256u
+ 
+ /* sweetgpuucslow=1: log what comes next, then give the persistent log time to reach the disk */
+ static int sweet_gpu_uc_slow = -1;
+@@ -208,12 +213,13 @@ class SweetGPUUserClient : public IOUserClient {
+ 
+ 	task_t fTask;
+ 	IOLock *fLock;
+-	struct sweet_gpu_bo fBOs[SWEET_GPU_CLIENT_BOS];
++	struct sweet_gpu_bo *fBOs;              /* SWEET_GPU_CLIENT_BOS; 160 KiB, so not inline (classes <= 16 KiB) */
+ 	uint32_t fLastSeq;
+ 	bool fSubmitted;
+ 	IOMemoryMap *fFenceMap;
+ 	uint64_t fLogged;                       /* unsupported selectors already logged */
+ 	uint32_t fReports;                      /* report lines logged */
++	bool fCleanLogged;                      /* first SWEET_GPU_SUBMIT_CLEAN submit logged */
+ 
+ 	struct sweet_gpu_bo *slot(uint32_t handle);
+ 	void release(struct sweet_gpu_bo *bo);
+@@ -244,9 +250,17 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ 	char name[32];
+ 	proc_selfname(name, sizeof(name));
+ 	bool root = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
++	/*
++	 * sweetgpuuser=<process name> also lets that one process in. backboardd
++	 * runs as mobile; the GL shim it loads opens SweetGPU.
++	 */
++	char user[32] = "";
++	bool named = !root && PE_parse_boot_argn("sweetgpuuser", user, sizeof(user)) && user[0] != '\0' &&
++	    strncmp(user, name, sizeof(name)) == 0;
+ 	IOLog("SWEET GPUUC: open by %s (pid %d, type %u): %s\n", name, proc_selfpid(), (unsigned)type,
+-	    !root ? "refused, not root" : type != 0 ? "refused, type is not 0" : "accepted");
+-	if (!root || type != 0) {
++	    !root && !named ? "refused, not root" : type != 0 ? "refused, type is not 0" :
++	    named ? "accepted (sweetgpuuser)" : "accepted");
++	if ((!root && !named) || type != 0) {
+ 		return false;
+ 	}
+ 	uc_next("IOUserClient::initWithTask");
+@@ -255,13 +269,17 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ 	}
+ 	fTask = owningTask;
+ 	fLock = IOLockAlloc();
+-	bzero(fBOs, sizeof(fBOs));
+-	return fLock != NULL;
++	fBOs = IONewZero(struct sweet_gpu_bo, SWEET_GPU_CLIENT_BOS);
++	return fLock != NULL && fBOs != NULL;
+ }
+ 
+ void
+ SweetGPUUserClient::free()
+ {
++	if (fBOs != NULL) {
++		IODelete(fBOs, struct sweet_gpu_bo, SWEET_GPU_CLIENT_BOS);
++		fBOs = NULL;
++	}
+ 	if (fLock != NULL) {
+ 		IOLockFree(fLock);
+ 		fLock = NULL;
+@@ -468,10 +486,17 @@ SweetGPUUserClient::submit(IOExternalMethodArguments *args)
+ 	}
+ 	bzero(&in, sizeof(in));
+ 	memcpy(&in, args->structureInput, len);
+-	if (in.count == 0 || in.count > SWEET_GPU_MAX_IBS || len < 8 + in.count * sizeof(struct sweet_gsvc_ib)) {
++	if (in.count == 0 || in.count > SWEET_GPU_MAX_IBS || len < 8 + in.count * sizeof(struct sweet_gsvc_ib) ||
++	    (in.flags & ~SWEET_GPU_SUBMIT_CLEAN) != 0) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	uc_next("submit %u IBs: syncImports, then sweet_gsvc_submit", in.count);
++	/*
++	 * 0121: cleaning every page of every BO took 7-10 ms per submit in
++	 * backboardd (G7p), most of its CPU time. A client that cleaned the
++	 * submit's CPU-written BOs itself (by its own mappings) skips it.
++	 */
++	bool clean = (in.flags & SWEET_GPU_SUBMIT_CLEAN) != 0;
++	uc_next("submit %u IBs: %s, then sweet_gsvc_submit", in.count, clean ? "cleaned by the client" : "syncImports");
+ 	IOLockLock(fLock);
+ 	for (uint32_t i = 0; i < in.count; i++) {
+ 		/* the service checks the IB against its BO; this checks the BO is ours */
+@@ -480,7 +505,12 @@ SweetGPUUserClient::submit(IOExternalMethodArguments *args)
+ 			return kIOReturnBadArgument;
+ 		}
+ 	}
+-	syncImports();
++	if (!clean) {
++		syncImports();
++	} else if (!fCleanLogged) {
++		fCleanLogged = true;
++		IOLog("SWEET GPUUC: client cleans its own BOs before submits (0121); no kernel clean at submit\n");
++	}
+ 	uint32_t seq = 0;
+ 	IOReturn ret = sweet_gpu_ret(sweet_gsvc_submit(in.ib, in.count, &seq));
+ 	if (ret == kIOReturnSuccess) {

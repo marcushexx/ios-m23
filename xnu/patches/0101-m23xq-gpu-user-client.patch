@@ -36,7 +36,7 @@ index 0000000..1bc777f
 +/*
 + * SweetGPU: the user client for the Adreno 619 kernel GPU service
 + * (bsd/dev/sweet_gsvc.c, docs/M23XQ_GPU.md stage 6U). Debug only.
-+ * From bcv18's ios-pixel-4a patches 0112 to 0112d (MIT).
++ * From frokfrdk/ios-sweet (sunfish) patches 0112 to 0112d (MIT).
 + *
 + * The service is published (IOResources "SweetGPUReady") once stage 6.7
 + * passed; IOServiceMatching("SweetGPU") then finds it. Only root may open

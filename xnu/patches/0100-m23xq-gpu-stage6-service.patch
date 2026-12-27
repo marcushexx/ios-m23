@@ -268,7 +268,7 @@ index 0000000..4d091ed
 @@ -0,0 +1,1502 @@
 +/*
 + * SM7225 (lagoon) Adreno 619 in the Galaxy M23, docs/M23XQ_GPU.md stage 6: the
-+ * kernel GPU service. From bcv18's ios-pixel-4a patches 0111 and 0111b (MIT);
++ * kernel GPU service. From frokfrdk/ios-sweet (sunfish) patches 0111 and 0111b (MIT);
 + * the hang-detect count, chip id, clocks and perf indices are this phone's.
 + *
 + * Builds on the CP that stage 5 left running outside secure mode, and adds

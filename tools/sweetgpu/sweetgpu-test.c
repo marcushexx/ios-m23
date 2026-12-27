@@ -1,6 +1,6 @@
 /*
  * sweetgpu-test: stage 6U check of the SweetGPU user client (patch 0101,
- * docs/M23XQ_GPU.md; from bcv18's ios-pixel-4a, MIT). Run as root on a kernel booted with sweetgpu=7
+ * docs/M23XQ_GPU.md; from frokfrdk/ios-sweet (sunfish), MIT). Run as root on a kernel booted with sweetgpu=7
  * sweetsvc=7 after "published SweetGPUReady" is in the log.
  *
  *   1. info (selector 15) and the read-only fence page

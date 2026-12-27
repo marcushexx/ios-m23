@@ -48,7 +48,7 @@ static int fault;       /* 1 GDSC never comes up, 2 cfg_ahb off at start, 3 RCG 
                          * refused, 43 GPU hang in the hold, 44 CP_HW_ERROR in the hold, 45 level-1 entry 8 in use,
                          * 46 GPU interrupt enabled, 47 no hardware hang detect, 48 no contiguous memory */
 static int level = 1, missing = -1, badrange = -1, stop = 0, cpstop = 0, zapstop = 0, svcstop = 0;
-static uint8_t *gic; static int perf = 1;
+static uint8_t *hcpu, *hram, *gic; static int perf = 1;
 static uint8_t *carve; static int tz, zapped, unsecure, intr_n; static uint64_t tz_md;
 #define RAM_PA 0x100000000ull
 #define RAM_SZ 0x400000ull
@@ -70,9 +70,9 @@ vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t len)
 	if (pa == 0xf0d00000u && len == 0x1000u && level >= 6 && !tz) return (vm_offset_t)carve;
 	fprintf(stderr, "UNEXPECTED MAP %#lx+%#lx\n", (long)pa, (long)len); exit(3);
 }
-vm_offset_t ml_io_map_wcomb(vm_offset_t pa, vm_size_t len) { if (pa != blob_pa[4] || len != blob_len[4]) exit(3); return (vm_offset_t)ram + (pa - RAM_PA); }
+vm_offset_t ml_io_map_wcomb(vm_offset_t pa, vm_size_t len) { if (pa >= 0x140000000ull && pa + len <= 0x140200000ull) return (vm_offset_t)hram + (pa - 0x140000000ull); /* uncached: DRAM itself */ if (pa != blob_pa[4] || len != blob_len[4]) exit(3); return (vm_offset_t)ram + (pa - RAM_PA); }
 vm_offset_t ml_static_ptovirt(uint64_t pa) { return (vm_offset_t)ram + (pa - RAM_PA); }
-int PE_parse_boot_argn(const char *n, void *p, int s) { if (!strcmp(n, "sweetgpu")) { memcpy(p, &level, s); return 1; } if (!strcmp(n, "sweetzap")) { memcpy(p, &zapstop, s); return 1; } if (!strcmp(n, "sweetsvc")) { memcpy(p, &svcstop, s); return 1; } if (!strcmp(n, "sweetcp")) { memcpy(p, &cpstop, s); return 1; } if (!strcmp(n, "sweetgmu")) { memcpy(p, &stop, s); return 1; } return 0; }
+int PE_parse_boot_argn(const char *n, void *p, int s) { const char *ev = getenv(n); /* any other boot-arg, from the environment */ if (ev && s == 4) { int v = atoi(ev); memcpy(p, &v, 4); return 1; } if (!strcmp(n, "sweetgpu")) { memcpy(p, &level, s); return 1; } if (!strcmp(n, "sweetzap")) { memcpy(p, &zapstop, s); return 1; } if (!strcmp(n, "sweetsvc")) { memcpy(p, &svcstop, s); return 1; } if (!strcmp(n, "sweetcp")) { memcpy(p, &cpstop, s); return 1; } if (!strcmp(n, "sweetgmu")) { memcpy(p, &stop, s); return 1; } return 0; }
 int SecureDTLookupEntry(void *b, const char *p, DTEntry *e) { (void)b; *e = p; return kSuccess; }
 int SecureDTGetProperty(DTEntry e, const char *n, void const **v, unsigned *s)
 {
@@ -121,7 +121,7 @@ void lck_mtx_unlock(int *l) { (void)l; if (--locked) exit(5); }
 /* Contiguous kernel memory at HEAP_PA: what the CPU sees, what is in DRAM, and what both last agreed on */
 #define HEAP_PA 0x140000000ull
 #define HEAP_SZ 0x200000ull
-static uint8_t *hcpu, *hram, *hsync; static uint8_t hused[HEAP_SZ >> 14]; static int hlive;
+static uint8_t *hsync; static uint8_t hused[HEAP_SZ >> 14]; static int hlive;
 int kmem_alloc_contig(vm_map_t m, vm_offset_t *va, vm_size_t sz, vm_offset_t mask, ppnum_t a, ppnum_t b, int c, int d)
 {
 	unsigned n = sz >> 14, run = 0; (void)m; (void)mask; (void)a; (void)b; (void)c; (void)d;
@@ -211,18 +211,18 @@ static uint32_t gr(uint32_t r) { return g32(gpub, r * 4); }
 static uint8_t *gpu_mem(uint64_t a) { check_idmap(); if (a < blob_pa[4] + 0x8a000 || a >= blob_pa[4] + blob_len[4]) die("GPU fetch outside our memory", (uint32_t)a); return ram + (a - RAM_PA); }
 static uint32_t par(uint32_t v) { return !(__builtin_popcount(v) & 1); }
 /* The window: level-1 entry 8, 4 KiB pages, translations cached until TLBIALL */
-static uint64_t tlb[16384]; static int hang_cp, waiting; static uint64_t wait_t0;
+static uint64_t tlb[131072]; static int hang_cp, waiting; static uint64_t wait_t0;
 static uint8_t *gpu_va(uint64_t a, int wr)
 {
 	if (a < 0x200000000ull) return gpu_mem(a);
 	uint32_t pg = (a - 0x200000000ull) >> 12; uint64_t t, d; check_idmap();
-	if (pg >= 16384) die("past the window", (uint32_t)a);
+	if (pg >= 131072) die("past the window", (uint32_t)a);
 	if (!tlb[pg]) {
 		memcpy(&t, smm + 0x8020, 8); memcpy(&d, ram + ((t & 0xfffffffff000ull) - RAM_PA) + 64, 8);
 		if ((d & 3) != 3) die("window not on", 0);
 		memcpy(&d, gpu_mem((d & 0xfffffffff000ull) + 8 * (pg >> 9)), 8);
 		if ((d & 3) != 3) die("window L2", pg);
-		memcpy(&d, gpu_mem((d & 0xfffffffff000ull) + 8 * (pg & 511)), 8);
+		{ uint64_t l3 = (d & 0xfffffffff000ull) + 8 * (pg & 511); memcpy(&d, l3 >= HEAP_PA ? hram + (l3 - HEAP_PA) : gpu_mem(l3), 8); }
 		if ((d & 0xfff) != 0xe43) die("window page not mapped", pg);
 		tlb[pg] = d & 0xfffffffff000ull;
 	}
@@ -598,7 +598,7 @@ int main(int c, char **v)
 	qf[0x15] = 169;
 	mprotect(rsc, 0x4000, PROT_READ); mprotect(db, 0x20000, PROT_READ); mprotect(qf, 0x1000, PROT_READ); mprotect(ram, at, PROT_READ);
 	sweet_gpu_init();
-	if (hlive && level >= 7 && !gs_dead && svcstop >= 3) die("kernel memory leaked", hlive);
+	if (hlive && hlive != 0x100000 >> 14 /* the window tables stay */ && level >= 7 && !gs_dead && svcstop >= 3) die("kernel memory leaked", hlive);
 	printf("SIM: %llu s of simulated time\n", (unsigned long long)(now_ns / 1000000000ull));
 	return 0;
 }

@@ -1,0 +1,214 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a62416c..76fcb1c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -33,10 +33,25 @@
+  * default framebuffer surface. The kernel text console keeps drawing over
+  * the GUI by default: boot-arg sweetfb_noconsole=1 stops drawing it from
+  * the first swap on (it still reaches the persistent log; panics draw).
++ *
++ * GPU-drawn surfaces (from frokfrdk/ios-sweet (sunfish) patches 0119 and 0120, MIT):
++ * sweetfb_gpusync (default 1): backboardd swaps after a glFlush, so the GPU
++ * may still be drawing, and the CPU may hold old lines of the surface (it is
++ * cacheable, the GPU is not coherent). Each present first waits for the GPU
++ * (SWEET_FB_SYNC_WAIT_MS cap) and cleans and invalidates what it reads. On a
++ * timeout the frame is tried again next tick unless a newer swap came in; the
++ * third timeout in a row copies anyway.
++ * sweetfb_swapwait (default 1): a swap waits (SWEET_FB_SWAP_WAIT_MS cap) until
++ * the previous frame has been copied, so CA does not draw into it too early.
++ * Neither waits before the GPU service is up. FBSYNC logs both every 5 s.
+  */
+ #include "SweetSurface.h"
+ 
+-extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
++extern "C" {
++extern int sweet_console_muted;         /* osfmk/console/serial_console.c */
++int sweet_gsvc_wait_idle(uint32_t timeout_ms);  /* bsd/dev/sweet_gsvc.c */
++void flush_dcache64(addr64_t addr, unsigned count, int phys);
++}
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -50,6 +65,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <sys/proc.h>
++#include <sys/errno.h>
+ 
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+@@ -113,6 +129,7 @@ public:
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
++	bool          fPresenting;    /* the vsync loop is copying a swapped frame */
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+@@ -121,7 +138,7 @@ public:
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+-	void present(const uint8_t *rec);
++	bool present(const uint8_t *rec);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -149,6 +166,66 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++/* GPU sync, see the comment at the top. One AppleCLCD; sync state is the vsync loop's, swap state under fLock */
++#define SWEET_FB_SYNC_WAIT_MS   12u
++#define SWEET_FB_SWAP_WAIT_MS   50u
++static int sweet_fb_gpusync = 1, sweet_fb_swapwait = 1;
++static bool sweet_fb_gpu_up;            /* the service answered at least once */
++static uint64_t sweet_fb_sync_n, sweet_fb_sync_abs, sweet_fb_sync_max, sweet_fb_sync_late, sweet_fb_sync_forced;
++static uint32_t sweet_fb_sync_streak;
++static uint64_t sweet_fb_swapwait_n, sweet_fb_swapwait_ms, sweet_fb_swapwait_late;
++
++/* false if the GPU is still busy and the frame should wait */
++static bool
++sweet_fb_sync_gpu(void)
++{
++	if (!sweet_fb_gpusync) {
++		return true;
++	}
++	uint64_t t0 = mach_absolute_time();
++	int r = sweet_gsvc_wait_idle(SWEET_FB_SYNC_WAIT_MS);
++	if (r == ENXIO) {
++		sweet_fb_gpu_up = false;
++		return true;    /* no GPU service (yet, or any more): CPU-drawn surfaces only */
++	}
++	sweet_fb_gpu_up = true;
++	if (r != 0) {
++		sweet_fb_sync_late++;
++		if (++sweet_fb_sync_streak < 3) {
++			return false;
++		}
++		sweet_fb_sync_streak = 0;
++		sweet_fb_sync_forced++;
++		return true;
++	}
++	sweet_fb_sync_streak = 0;
++	uint64_t dt = mach_absolute_time() - t0;
++	sweet_fb_sync_n++;
++	sweet_fb_sync_abs += dt;
++	if (dt > sweet_fb_sync_max) {
++		sweet_fb_sync_max = dt;
++	}
++	return true;
++}
++
++static void
++sweet_fb_sync_report(void)
++{
++	if (sweet_fb_sync_n == 0 && sweet_fb_sync_late == 0) {
++		return;
++	}
++	uint64_t avg = 0, max = 0;
++	if (sweet_fb_sync_n != 0) {
++		absolutetime_to_nanoseconds(sweet_fb_sync_abs / sweet_fb_sync_n, &avg);
++	}
++	absolutetime_to_nanoseconds(sweet_fb_sync_max, &max);
++	IOLog("SWEET FBSYNC: %llu presents/5s, GPU wait avg %llu us max %llu us, %llu timed out, %llu copied anyway; "
++	    "%llu swaps waited %llu ms, %llu gave up\n", sweet_fb_sync_n, avg / 1000, max / 1000, sweet_fb_sync_late,
++	    sweet_fb_sync_forced, sweet_fb_swapwait_n, sweet_fb_swapwait_ms, sweet_fb_swapwait_late);
++	sweet_fb_sync_n = sweet_fb_sync_abs = sweet_fb_sync_max = sweet_fb_sync_late = sweet_fb_sync_forced = 0;
++	sweet_fb_swapwait_n = sweet_fb_swapwait_ms = sweet_fb_swapwait_late = 0;
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -195,6 +272,8 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	PE_parse_boot_argn("sweetfb_gpusync", &sweet_fb_gpusync, sizeof(sweet_fb_gpusync));
++	PE_parse_boot_argn("sweetfb_swapwait", &sweet_fb_swapwait, sizeof(sweet_fb_swapwait));
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -249,13 +328,25 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		if (rec != NULL) {
+ 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+ 			fb->fDirty = false;
++			fb->fPresenting = true;
+ 		}
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
+-		fb->present(rec);
++		bool shown = fb->present(rec);
++		IOLockLock(fb->fLock);
++		if (!shown && !fb->fDirty) {
++			/* the GPU was still busy: show this frame later, unless a newer swap replaced it */
++			memcpy(fb->fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++			fb->fDirty = true;
++		}
++		fb->fPresenting = false;
++		IOLockUnlock(fb->fLock);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
++	if ((count % 300) == 0) {
++		sweet_fb_sync_report();
++	}
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ }
+ 
+@@ -300,6 +391,19 @@ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
++	uint32_t waited = 0;
++	while (sweet_fb_swapwait && sweet_fb_gpu_up && !fPowerOff && (fDirty || fPresenting) &&
++	    waited < SWEET_FB_SWAP_WAIT_MS) {
++		IOLockUnlock(fLock);
++		IOSleep(1);
++		waited++;
++		IOLockLock(fLock);
++	}
++	if (waited != 0) {
++		sweet_fb_swapwait_n++;
++		sweet_fb_swapwait_ms += waited;
++		sweet_fb_swapwait_late += waited >= SWEET_FB_SWAP_WAIT_MS && (fDirty || fPresenting);
++	}
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+@@ -308,11 +412,14 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	}
+ }
+ 
+-void
++bool
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 
++	if (!sweet_fb_sync_gpu()) {
++		return false;
++	}
+ 
+ 	if (!fConsolePaused) {
+ 		int quiet = 0;
+@@ -391,6 +498,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 			src = 0;
+ 		}
+ 		if (src != 0 && bpe == 4) {
++			if (sweet_fb_gpusync && sweet_fb_gpu_up) {
++				uint64_t first = (uint64_t)s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4;
++				flush_dcache64((addr64_t)(src + first), (unsigned)(last - first), FALSE);
++			}
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+@@ -399,6 +510,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
++	return true;
+ }
+ 
+ bool
