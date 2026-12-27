@@ -368,7 +368,7 @@ Fences, indirect buffers and the window work; the buffer self-tests had no bad p
 The hang detectors fired as intended (hardware after 265 ms, software after 2001 ms).
 430 MHz measured 430.002 MHz. No CP or SMMU fault, iOS kept running.
 
-## Stage 7: the iOS interface on the GPU (built, first boot failed)
+## Stage 7: the iOS interface on the GPU (works, being fixed up)
 
 CoreAnimation in backboardd falls back from Metal to OpenGL ES. `libsweeteagl.dylib`
 (Mesa's freedreno plus an EAGLContext stand-in, `tools/sweetgl`) serves that through
@@ -423,3 +423,18 @@ of patch 0046. `0105-m23xq-surface-client-memory.patch` brings those changes ove
 refuses selectors 6 and 7, honours `IOSurfaceAddress`, aligns rows to 64 bytes and pads
 to 4 rows. It applies cleanly; not compiled or run yet. All other patches the two
 projects share are identical.
+
+**Third boot, 2026-12-27 (with 0105): the GPU draws the iOS home screen.** No backboardd
+crash; 321 GPU submits in the busiest logged 5 s. Text, dock and layers look right. Two
+faults seen by the owner:
+
+- App icons are sheared. They are 180x180 client-memory images; the surface stride is 768
+  and rowfix in tools/sweetgl assumes 736. The log does not show the real row spacing.
+  `0106-m23xq-surface-client-rows.patch` copies such images row by row to the spacing
+  rowfix reads, and logs the spacing the caller asked for. The row calculation is checked
+  on the host; the patch is not compiled or run yet. A copied image does not follow later
+  changes to the caller's memory.
+- Slight stutter: at most 103 frames in 5 s (about 21 a second), with `sweetfb_hz=30`.
+  The next image uses `sweetfb_hz=60`.
+
+The two home screen widgets show only "Waiting...", cause not looked into.

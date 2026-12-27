@@ -1,0 +1,112 @@
+Subject: [PATCH] m23xq: lay a caller's image rows out as the GPU library reads them
+
+First boot with the home screen drawn by the GPU: the 180x180 icons were
+sheared. Their rows are spaced as the caller asked, the surface says that
+rounded up to 64, and tools/sweetgl reads small images at width * bpe rounded
+up to 32. When the caller's spacing is not the one that will be read, copy the
+rows one by one instead of using the pages in place. The create log line now
+shows both spacings.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 6917c0a..a047ed1 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -10,7 +10,8 @@
+  *   sel 0   create: scalar [parent id], struct in = serialized property
+  *           dictionary (binary or XML), struct out = lock result (0xa68).
+  *           With IOSurfaceAddress the surface is the caller's own pages
+- *           (wired), or a copy of them if they cannot be wired.
++ *           (wired), or a copy of them if they cannot be wired or their
++ *           rows are spaced differently (sweet_surface_client_rows).
+  *   sel 4   lookup by id: scalar [id], struct out = lock result
+  *   sel 34  lookup by mach port: scalar [port name], struct out = lock result
+  *   sel 35  create mach port: scalars [id, options], scalar out [port name]
+@@ -660,6 +661,33 @@ IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArgument
+ 	return ret;
+ }
+ 
++/*
++ * Row spacing of a caller's pixels (from) and the one they need here (to).
++ * sweet_surface_layout rounds bytesPerRow up to 64, which does not move the
++ * caller's rows. For small images tools/sweetgl (rowfix) reads rows at
++ * width * bpe rounded up to 32 when that is below the surface's stride, and
++ * at the stride otherwise. 180x180 icons do not come at 736, so they were
++ * sheared. The two are equal when the pixels can be used where they are.
++ */
++#define SWEET_ROWFIX_MAX_BYTES  (4u << 20)      /* ROWFIX_MAX_BYTES in sweeteagl.m */
++
++static void
++sweet_surface_client_rows(SweetSurface *s, uint32_t asked, uint32_t *from, uint32_t *to)
++{
++	uint64_t used = (uint64_t)s->width * s->bytesPerElement, packed = (used + 31) & ~31ull;
++
++	*from = *to = s->bytesPerRow;
++	if (asked < used || used == 0 || s->height < 2 || s->planeCount != 0 || s->offset != 0 ||
++	    s->elementWidth != 1 || s->elementHeight != 1) {
++		return;
++	}
++	*from = asked;
++	if (packed < s->bytesPerRow && packed * s->height <= SWEET_ROWFIX_MAX_BYTES &&
++	    (s->bytesPerElement == 1 || s->bytesPerElement == 2 || s->bytesPerElement == 4)) {
++		*to = (uint32_t)packed;
++	}
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ {
+@@ -701,7 +729,11 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	OSNumber *addrKey = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
+ 	uint64_t client = addrKey != NULL ? addrKey->unsigned64BitValue() : 0;
+ 	const char *how = "";
++	uint32_t from = 0, to = 0;
+ 	if (ret == kIOReturnSuccess && client != 0) {
++		sweet_surface_client_rows(s, sweet_dict_u32(props, "IOSurfaceBytesPerRow", 0), &from, &to);
++	}
++	if (ret == kIOReturnSuccess && client != 0 && from == to) {
+ 		/*
+ 		 * kIOSurfaceClientAddress: the surface is the caller's own memory.
+ 		 * CA::Render::Image::retain_iosurface passes its pixels this way
+@@ -739,13 +771,27 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			bzero(mem->getBytesNoCopy(), s->allocSize);
+ 			if (client != 0) {
+ 				/* The pixels end at bytesPerRow * height; the 4-row padding may not be mapped. */
+-				uint64_t len = (uint64_t)s->bytesPerRow * s->height;
++				uint32_t used = s->width * s->bytesPerElement;
++				uint64_t len = from == to ? (uint64_t)s->bytesPerRow * s->height :
++				    (uint64_t)from * (s->height - 1) + used;
+ 				IOMemoryDescriptor *src = len <= s->allocSize ?
+ 				    IOMemoryDescriptor::withAddressRange(client, len, kIODirectionOut, fTask) : NULL;
+ 				how = " copy failed";
+ 				if (src != NULL && src->prepare(kIODirectionOut) == kIOReturnSuccess) {
+-					if (src->readBytes(0, mem->getBytesNoCopy(), len) == len) {
+-						how = " copied";
++					uint8_t *dst = (uint8_t *)mem->getBytesNoCopy();
++					if (from == to) {
++						if (src->readBytes(0, dst, len) == len) {
++							how = " copied";
++						}
++					} else {
++						uint32_t y = 0;
++						while (y < s->height && src->readBytes((IOByteCount)from * y,
++						    dst + (uint64_t)to * y, used) == used) {
++							y++;
++						}
++						if (y == s->height) {
++							how = " repacked";
++						}
+ 					}
+ 					src->complete();
+ 				}
+@@ -763,9 +809,9 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		sweet_surface_creates_logged++;
+-		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u%s -> 0x%x\n",
++		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u%s rows %u->%u -> 0x%x\n",
+ 		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+-		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), how, ret);
++		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), how, from, to, ret);
+ 	}
+ 	props->release();
+ 	if (ret != kIOReturnSuccess) {
