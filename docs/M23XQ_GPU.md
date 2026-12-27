@@ -110,7 +110,7 @@ Phone run, 2026-12-27: `stage 1 done`, iOS kept running.
 - GCC_GPU_MISC reads 0; Samsung's kernel sets bits 1:0 there.
 - Not touched yet: GPU block, GX, GPU SMMU, writes to the GMU.
 
-## Stage 2 (patch 0096, steps 0 to 5 work on the phone)
+## Stage 2 (patch 0096, works on the phone, all steps)
 
 - `sweetgpu=3` runs stages 0 and 1, then lets the GMU firmware power GX, the
   drawing part. On the Pixel the core clock never ran when the CPU drove GX, so
@@ -183,3 +183,14 @@ Phone run, 2026-12-27, `sweetgmu=5`: `stage 2 done at 2.5`, iOS kept running.
   acked with error 0; the acks match the Pixel's word for word.
 - The running firmware reports 0x10110000 = 1.17.
 - No SMMU fault. gx_gfx3d still at 9600 kHz (measured before HFI).
+
+Phone run, 2026-12-27, `sweetgmu=6`: `stage 2 done at 2.6`, iOS kept running.
+Stage 2 is complete.
+
+- OOB_GPU and OOB_DCVS acked, DCVS_RETURN 0. PLL0 L 0x1a; measured gx_gfx3d
+  253002 kHz, cx_gfx3d 253000 kHz, cx_gmu 200001 kHz.
+- First GX reads: RBBM_STATUS 0x1, no interrupts, GBIF not halted. The CP
+  always-on counter advances with the GMU counter (+22030 and +22025).
+- 60 s monitor: firmware alive, GX on, no SMMU fault.
+- Next is stage 3: SMMU bank 0 and stream 0 for the GPU itself (the Pixel's
+  patch 0106).
