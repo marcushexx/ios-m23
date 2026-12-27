@@ -110,7 +110,7 @@ Phone run, 2026-12-27: `stage 1 done`, iOS kept running.
 - GCC_GPU_MISC reads 0; Samsung's kernel sets bits 1:0 there.
 - Not touched yet: GPU block, GX, GPU SMMU, writes to the GMU.
 
-## Stage 2 (patch 0096, step 0 works on the phone)
+## Stage 2 (patch 0096, steps 0 and 1 work on the phone)
 
 - `sweetgpu=3` runs stages 0 and 1, then lets the GMU firmware power GX, the
   drawing part. On the Pixel the core clock never ran when the CPU drove GX, so
@@ -145,3 +145,10 @@ Phone run, 2026-12-27, `sweetgmu=0`: `stage 2 done at 2.0`, iOS kept running.
 - GX is off: gx_gdscr 0x00222001, clamp set, PLL0 stopped.
 - GPU-GMU-MEM arrived, 1 MiB at 0x10e4fc000.
 - Reads only, so whether the hypervisor accepts writes here is still open.
+
+Phone run, 2026-12-27, `sweetgmu=1`: `stage 2 done at 2.1`, iOS kept running.
+
+- The hypervisor accepts SMMU writes from EL1: streams 4 and 5 (SMR0, SMR1) and
+  context bank 4 read back as written, no fault latched.
+- All six GMU regions are mapped; the tables fill their 0x6000 bytes exactly.
+- The GMU itself has not used the mapping yet.
