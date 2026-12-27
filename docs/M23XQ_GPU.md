@@ -223,7 +223,7 @@ Phone run, 2026-12-27: `stage 3 done`, iOS kept running.
 - No fault on bank 0 or bank 4 for 30 s, RBBM_STATUS3 0, GMU alive.
 - Not tested yet: a real table walk by the GPU.
 
-## Stage 4 (patch 0098; 4.0 to 4.4 passed on the phone: the CP runs)
+## Stage 4 (patch 0098; passed on the phone)
 
 `sweetgpu=5 sweetgmu=6 sweetcp=N`: stages 0 to 3, then the command processor
 (new `sweet_cp.c`, from the Pixel's patches 0107 and 0108). `sweetcp=N` stops
@@ -263,3 +263,8 @@ Phone, 2026-12-27, `sweetcp=4`: stage 4 done at 4.4. With the SQE started on an
 empty ring the GPU stays idle at 1 ms, 100 ms and 1 s with no CP fault and no
 SMMU fault on bank 0 or 4, so the microcode fetch through bank 0 worked.
 CP_ME_INIT was consumed: RPTR 9, idle after 10 us, as on the Pixel.
+
+Phone, 2026-12-27, `sweetcp=6`: **stage 4 passed.** The first marker and all 80
+batches of 64 landed (logged batches idle within 10 us), two ring wraps, last
+value 0x5ee723ff, RPTR = WPTR 2059, tripwire page unchanged. Hold: markers
+0x5ee72001..3 at 10, 20 and 30 s, no CP, CP_PROTECT or SMMU fault.
