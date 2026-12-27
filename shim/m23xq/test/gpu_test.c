@@ -1,5 +1,5 @@
 /*
- * Host test of the M23 GPU stages 0 to 2 (patches 0094 to 0096): the real sweet_rpmh.c and
+ * Host test of the M23 GPU stages 0 to 3 (patches 0094 to 0097): the real sweet_rpmh.c and
  * sweet_gpu.c run on fake memory, with the firmware files given as arguments
  * SQE GMU ZAP-MDT ZAP-B02 and a made-up cmd-db. MMIO writes trap: the
  * registers and the cmd-db are mapped read-only while the thread runs.
@@ -30,7 +30,8 @@ static uint64_t blob_pa[5], blob_len[5];
 static uint8_t *gcc, *cc, *gmu, *cxm, *smm, *pcfg, *pseq, *gpub;
 static int fault;       /* 1 GDSC never comes up, 2 cfg_ahb off at start, 3 RCG stuck, 4 CX already on,
                          * 5 SMR refused, 6 CM3 never starts, 7 OOB not acked, 8 HFI ack error, 9 gfx3d clock dead,
-                         * 10 PDC write dropped, 11 SMMU fault at CM3 start, 12 wrong gfx.lvl table */
+                         * 10 PDC write dropped, 11 SMMU fault at CM3 start, 12 wrong gfx.lvl table,
+                         * 13 GPU SMR refused, 14 GPU bank fault, 15 GPU stalled, 16 bank 0 in use */
 static int level = 1, missing = -1, badrange = -1, stop = 0;
 #define RAM_PA 0x100000000ull
 #define RAM_SZ 0x400000ull
@@ -110,6 +111,20 @@ static uint8_t *walk(uint32_t sid, uint32_t va)
 	}
 	die("GMU stream not matched", sid); return 0;
 }
+/* the GPU's stream 0: bank 0, 36-bit input, 1 GiB blocks, DRAM 1:1 and nothing else */
+static void check_idmap(void)
+{
+	uint8_t *cb = smm + 0x8000; uint64_t t, d; int hit = 0;
+	for (int i = 0; i < 24; i++) if (g32(smm, 0x800 + 4 * i) == 0x80000000u) { hit++; if (g32(smm, 0xc00 + 4 * i) & 0x300ff) die("stream 0 not on bank 0", i); }
+	if (hit != 1 || !(g32(cb, 0) & 1) || (g32(cb, 0x30) & 0x3f) != 28) die("GPU bank", hit);
+	memcpy(&t, cb + 0x20, 8); t &= 0xfffffffff000ull;
+	if (t < blob_pa[4] + 0x89000 || t + 0x1000 > blob_pa[4] + blob_len[4]) die("GPU table place", 0);
+	for (uint64_t i = 0; i < 64; i++) {
+		memcpy(&d, ram + (t - RAM_PA) + 8 * i, 8);
+		if (i >= 2 && i < 6 ? (d & 0xffffc0000000ull) != i << 30 || (d & 3) != 1 || !(d & 1 << 10) || (d & 1 << 7) : d != 0) die("1:1 entry", (uint32_t)i);
+	}
+	printf("SIM: stream 0 walks to DRAM 1:1\n");
+}
 static void hfi_msg(void)
 {
 	uint8_t *q = walk(5, g32(gmu, GR(0x1f985))); static const int want[5] = {0, 1, 4, 3, 5};
@@ -178,6 +193,7 @@ static uint32_t gpu_rd(vm_offset_t base, uint32_t off)
 	}
 	if (b == gmu && off == 0x1f888u * 4 - 0x6a000u) return ticks += 19200;
 	if (b == gmu && off == 0x1f889u * 4 - 0x6a000u) return ticks < 0x80000000u;
+	if (b == gpub && off == 0x213 * 4) { check_idmap(); return fault == 15 ? 1u << 24 : 0; }
 	return g32(b, off);
 }
 static void gpu_wr(vm_offset_t base, uint32_t off, uint32_t val)
@@ -185,7 +201,7 @@ static void gpu_wr(vm_offset_t base, uint32_t off, uint32_t val)
 	uint8_t *b = (uint8_t *)base;
 	check(b, off);
 	if (b >= ram && b < ram + RAM_SZ) {
-		if (b != ram + (blob_pa[4] - RAM_PA) || off >= 0x89000) die("write outside GMU memory", off);
+		if (b != ram + (blob_pa[4] - RAM_PA) || off >= (level >= 4 && gpu_oob ? 0x8a000 : 0x89000)) die("write outside GMU memory", off);
 		p32(b, off, val); return;
 	}
 	if (level < 3 || !stop) { if (b == gmu || b == pcfg || b == pseq || b == gpub || (b >= smm && b < smm + 0x10000)) die("write in a read-only step", off); }
@@ -196,13 +212,13 @@ static void gpu_wr(vm_offset_t base, uint32_t off, uint32_t val)
 		p32(b, off, val); return;
 	}
 	if (b == smm) {
-		if (off >= 0x800 && off < 0x860) { if (fault == 5 && val >> 31) val = 0; p32(b, off, val); return; }
+		if (off >= 0x800 && off < 0x860) { if ((fault == 5 || (fault == 13 && gpu_oob)) && val >> 31) val = 0; p32(b, off, val); return; }
 		if ((off >= 0xc00 && off < 0xc60) || off == 0x68 || off == 0x70 || off == 0) { p32(b, off, val); return; }
 		die("unexpected SMMU write", off);
 	}
 	if (b > smm && b < smm + 0x10000) {
-		if (b == smm + 0x8000) die("write to the GPU's own bank", off);
-		if (off == 0x58) val = 0;
+		if (b == smm + 0x8000 && (level < 4 || !gpu_oob)) die("write to the GPU's own bank", off);
+		if (off == 0x58) val = fault == 14 && b == smm + 0x8000 ? 2 : 0;
 		p32(b, off, val); return;
 	}
 	if ((b == gcc && (off == 0x35008 || off == 0x3500c || off == 0x35f08 || off == 0x35f24 || off == 0x2c008)) ||
@@ -238,6 +254,7 @@ int main(int c, char **v)
 	p32(cc, 0x106c, 0x00222001); p32(cc, 0x1078, 1);
 	p32(cc, 0x109c, 1u << 31); p32(cc, 0x1098, 1u << 31); p32(cc, 0x108c, 1u << 31);
 	if (fault == 4) { p32(cc, 0x106c, 0x8000); p32(cc, 0x1540, 1u << 31); }
+	if (fault == 16) p32(smm + 0x8000, 0, 1);
 	if (c < 5) return 2;
 	if (c > 5) level = atoi(v[5]);
 	if (c > 6) missing = atoi(v[6]);

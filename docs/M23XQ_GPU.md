@@ -194,3 +194,23 @@ Stage 2 is complete.
 - 60 s monitor: firmware alive, GX on, no SMMU fault.
 - Next is stage 3: SMMU bank 0 and stream 0 for the GPU itself (the Pixel's
   patch 0106).
+
+## Stage 3 (patch 0097, not yet run on the phone)
+
+`sweetgpu=4 sweetgmu=6`: all of stage 2, then the GPU's own SMMU bank, from the
+Pixel's patch 0106.
+
+- One level-1 table in GPU-GMU-MEM at +0x89000 maps 0x80000000..0x17fffffff
+  1:1 in 1 GiB blocks (non-cacheable, read/write). That is this phone's 4 GiB
+  of DRAM; the Pixel's range ends at 0x1ffffffff.
+- Stream 0 goes to bank 0 (kgsl's GPU bank) with a 36-bit input range. The GMU
+  keeps bank 4. Every write is read back; a mismatch undoes the stream match.
+- Then the fault registers, RBBM_STATUS3 (stalled on a fault) and a 30 s monitor.
+- The blocks also cover memory reserved for secure firmware. The GPU sends no
+  traffic in this stage; later stages must only give it our own buffers.
+- Pass: readback as written, no fault on either bank, not stalled, iOS stable.
+  The first real table walk is stage 4's first CP fetch.
+
+Host test: levels 1 to 3 as before; level 4 passes with a model check of the
+table; a refused stream match, a busy bank, a bank fault and a stalled GPU each
+stop it. The model says nothing about the hypervisor.
