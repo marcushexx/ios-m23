@@ -41,7 +41,6 @@ The firmware was copied read-only from the phone to `research/m23-gpu/fw`
 
 - Does Samsung's hypervisor let EL1 touch the GPU block and its SMMU? (GCC, gpucc,
   GMU and cx_misc are allowed: see stage 1.)
-- Does TrustZone accept the zap load from our kernel?
 - GCC debug/misc offsets still need checking (RPMh levels and speed bin: see stage 0).
 - Whether the Pixel's GPU memory map fits the M23 RAM layout.
 
@@ -268,7 +267,7 @@ batches of 64 landed (logged batches idle within 10 us), two ring wraps, last
 value 0x5ee723ff, RPTR = WPTR 2059, tripwire page unchanged. Hold: markers
 0x5ee72001..3 at 10, 20 and 30 s, no CP, CP_PROTECT or SMMU fault.
 
-## Stage 5 (patch 0099; 5.0 passed on the phone, the zap is not loaded yet)
+## Stage 5 (patch 0099; 5.0 to 5.3 passed on the phone: TrustZone loads the zap)
 
 `sweetgpu=6 sweetgmu=6 sweetcp=5 sweetzap=N`: stages 0 to 4 (through 4.5), then
 the zap shader (new `sweet_zap.c`, from the Pixel's patches 0109 and 0110).
@@ -304,3 +303,10 @@ our kernel: PAS_INIT_IMAGE, MEM_SETUP and AUTH_AND_RESET are available.
 PAS_IS_SUPPORTED reads 0 for 13, 1, 4, 9 and 18, as on the Pixel. 0xf0d00000 maps
 and reads without a fault (0xffffffff, 0xfffeffff; 5.3 will prove it holds data).
 Metadata copy at 0x10e597000, 0 words differ.
+
+Phone, 2026-12-27, `sweetzap=3`: **TrustZone accepted the zap**, done at 5.3.
+PAS_INIT_IMAGE 0 after 13 interrupted resumes (102 ms; 17 ms on the Pixel),
+PAS_MEM_SETUP(0xf0d00000, 0x1000) 0, 496 words written with 0 differing,
+PAS_AUTH_AND_RESET 0 in 2.5 ms. No fault, iOS kept running. The 5.1 write landed
+in secure mode, as on the Pixel, so 5.5's write alone will not prove that 5.4
+left secure mode; that SET_SECURE_MODE does not hang the CP will.
