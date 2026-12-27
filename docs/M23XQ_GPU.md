@@ -455,3 +455,11 @@ bandwidth for the GPU, which may slow it down; not measured.
 host test covers a stall that ends (fault 49) and a real hang (43). It does not fix a real
 hang. The next image also turns off two library diagnostics (`SWEETEAGL_STRIPE=0`,
 `SWEETEAGL_TEXCHECK=0`), which read images back and log draws during scrolling.
+
+**Fifth image, 2026-12-28 (with 0107, diagnostics off), two boots:** the owner saw the white
+screen in one and not in the other. Only the last boot's log survives, since every boot
+writes the log from the start again; that one is the good run (at least 120 s after
+backboardd started, no stall). So the stall state is still not captured. In the good run
+backboardd used 5.1 to 6.1 s of CPU time per 5 s while scrolling and showed at most about
+19 frames a second in those periods, with an average GPU wait under 2 ms per frame: the CPU
+side limits the speed, not the GPU.
