@@ -223,7 +223,7 @@ Phone run, 2026-12-27: `stage 3 done`, iOS kept running.
 - No fault on bank 0 or bank 4 for 30 s, RBBM_STATUS3 0, GMU alive.
 - Not tested yet: a real table walk by the GPU.
 
-## Stage 4 (patch 0098; 4.0 to 4.2 passed on the phone, the CP has not run yet)
+## Stage 4 (patch 0098; 4.0 to 4.4 passed on the phone: the CP runs)
 
 `sweetgpu=5 sweetgmu=6 sweetcp=N`: stages 0 to 3, then the command processor
 (new `sweet_cp.c`, from the Pixel's patches 0107 and 0108). `sweetcp=N` stops
@@ -258,3 +258,8 @@ RBBM_GBIF_HALT and RBBM_NC_MODE_CNTL (0xdeafbead), RBBM_PERFCTR_GPU_BUSY_MASKED
 SECVID_TRUST_CNTL is 1 (secure mode). SQE word 0x197. PC_DBG_ECO_CNTL was
 0x00180000 at reset, before we wrote Samsung's 0x00018000; check this first if
 drawing misbehaves later.
+
+Phone, 2026-12-27, `sweetcp=4`: stage 4 done at 4.4. With the SQE started on an
+empty ring the GPU stays idle at 1 ms, 100 ms and 1 s with no CP fault and no
+SMMU fault on bank 0 or 4, so the microcode fetch through bank 0 worked.
+CP_ME_INIT was consumed: RPTR 9, idle after 10 us, as on the Pixel.
