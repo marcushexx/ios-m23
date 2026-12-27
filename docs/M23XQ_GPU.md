@@ -356,3 +356,9 @@ page tables with a TLB that only TLBIALL clears, keeps CPU cache and DRAM apart 
 the test buffers, enforces CP_PROTECT and runs the poller on simulated time. 14 new
 injected failures: 13 stop at their step, a refused 565 MHz is accepted. Patch 0101
 has not been compiled here; the kernel build will be its first check.
+
+Phone, 2026-12-27, `sweetsvc=1`: stage 6 done at 6.1. All 32 CP_PROTECT entries,
+CP_PROTECT_CNTL 0xb, the hang-detect count 0x403fffff and the interrupt mask
+0x03d0e242 read back as written; the marker after them landed. Level-1 entry 8 was
+free, INTID 332 disabled. No CP or SMMU fault, iOS kept running. The owner chose to
+go straight to `sweetsvc=7` next instead of 3 and 5.
