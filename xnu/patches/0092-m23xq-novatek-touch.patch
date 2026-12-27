@@ -12,16 +12,21 @@ index 6630131..244df7d 100644
  bsd/dev/sweet_usb.c			standard
 diff --git a/bsd/dev/sweet_nvt.c b/bsd/dev/sweet_nvt.c
 new file mode 100644
-index 0000000..7059acf
+index 0000000..f17d260
 --- /dev/null
 +++ b/bsd/dev/sweet_nvt.c
-@@ -0,0 +1,793 @@
+@@ -0,0 +1,569 @@
 +/*
-+ * M23XQ touch: Novatek NT36672C (NT36675 register map) on QUPv3 SE2, SPI mode 0,
-+ * FIFO, polled. The IC has no flash: its firmware comes from the device tree
-+ * (/sweet-nvt "firmware", see tools/mkadt.py --touchfw) and is written to the
-+ * IC's RAM on every boot. Register facts: Samsung's GPL SM7225 kernel
-+ * (nt36523_spi, gcc-lagoon, pinctrl-lagoon, spi-geni-qcom) and this phone's FDT.
++ * M23XQ touch: Novatek NT36672C (NT36675 register map), SPI mode 0, polled.
++ * The IC has no flash: its firmware comes from the device tree (/sweet-nvt
++ * "firmware", see tools/mkadt.py --touchfw) and is written to the IC's RAM on
++ * every boot. Register facts: Samsung's GPL SM7225 kernel (nt36523_spi,
++ * pinctrl-lagoon) and this phone's FDT.
++ *
++ * The SPI controller on these pins (QUPv3 SE2) is set up by the secure world
++ * for GPI DMA only, its FIFO interface is off. Its four pins are therefore
++ * switched to plain GPIO and clocked by the CPU: no clock, DMA or IOMMU to set
++ * up. A report takes well under a millisecond, the firmware upload a second or so.
 + * The display side of the IC is already powered by ABL: no regulator, reset
 + * line, PLL or PMIC is touched. Enabled by boot-arg sweettouch=2.
 + */
@@ -43,76 +48,15 @@ index 0000000..7059acf
 +#endif
 +void sweet_nvt_init(void);
 +
-+#define NVT_GCC_PA      0x00100000u
 +#define NVT_TLMM_PA     0x0f100000u
-+#define NVT_SE_PA       0x00888000u
 +
-+/* GCC: wrapper 0 votes (m/s ahb, core, core_2x, s2) and the S2 clock source */
-+#define GCC_VOTE        0x52000u
-+#define GCC_VOTE_MASK   ((0xfu << 6) | (1u << 12))
-+#define GCC_S2_RCG      0x213a8u
-+#define RCG_CFG_MASK    0x371fu         /* mode, parent, divider */
-+#define RCG_CFG_XO      1u              /* parent 0 (19.2 MHz), divider 1 */
-+
++/* qup02 lanes 0-3 */
 +#define PIN_MISO        45u
 +#define PIN_MOSI        46u
 +#define PIN_CLK         56u
 +#define PIN_CS          57u
 +#define PIN_IRQ         22u
 +#define PIN_RST         102u
-+
-+#define SE_FORCE        0x020u
-+#define SE_OUTPUT       0x024u
-+#define SE_CGC          0x028u
-+#define SE_STATUS       0x040u
-+#define SE_MCLK         0x048u
-+#define SE_FIFO_OFF     0x064u
-+#define SE_FW           0x068u
-+#define SE_CLK_SEL      0x07cu
-+#define SE_CPHA         0x224u
-+#define SE_LOOPBACK     0x22cu
-+#define SE_CPOL         0x230u
-+#define SE_CS_INV       0x24cu
-+#define SE_CS_SEL       0x250u
-+#define SE_GRAN         0x254u
-+#define SE_DMA          0x258u
-+#define SE_TRANS        0x25cu
-+#define SE_TX_PACK      0x260u
-+#define SE_WORD_LEN     0x268u
-+#define SE_TX_LEN       0x26cu
-+#define SE_RX_LEN       0x270u
-+#define SE_DELAY        0x278u
-+#define SE_RX_PACK      0x284u
-+#define SE_CMD          0x600u
-+#define SE_CTRL         0x604u
-+#define SE_IRQ          0x610u
-+#define SE_IRQ_EN       0x614u
-+#define SE_IRQ_CLR      0x618u
-+#define SE_S_IRQ_EN     0x644u
-+#define SE_S_IRQ_CLR    0x648u
-+#define SE_TX           0x700u
-+#define SE_RX           0x780u
-+#define SE_TX_COUNT     0x800u
-+#define SE_RX_COUNT     0x804u
-+#define SE_TX_WM        0x80cu
-+#define SE_RX_WM        0x810u
-+#define SE_RX_RFR       0x814u
-+#define SE_GSI_EN       0xe18u
-+#define SE_EXT_IRQ      0xe1cu
-+#define SE_HW_TX        0xe24u
-+#define SE_HW_RX        0xe28u
-+#define SE_DMA_CFG      0xe30u
-+
-+#define IRQ_DONE        (1u << 0)
-+#define IRQ_ABORTED     (1u << 5)
-+/* overrun, illegal, failure, FIFO rx rd/wr and tx wr errors */
-+#define IRQ_ERRORS      ((7u << 1) | (3u << 24) | (1u << 29))
-+#define PACK0           0x0007f8feu     /* 4 bytes per word, MSB first, byte 0 low */
-+#define PACK1           0x000ffefeu
-+#define CMD_TX          (1u << 27)
-+#define CMD_DUPLEX      (3u << 27)
-+#define SPI_DIV         4u              /* 4.8 MHz; the IC allows 9.6 */
-+#define SPI_STALL_MS    100u
 +
 +#define IC_SWRST        0x3f0feu        /* DT novatek,swrst-n8-addr */
 +#define IC_RD_FAST      0x3f310u        /* DT novatek,spi-rd-fast-addr */
@@ -139,13 +83,13 @@ index 0000000..7059acf
 +#define NVT_H           2408
 +
 +static struct {
-+	vm_offset_t gcc, tlmm, se;
++	vm_offset_t tlmm;
 +	const uint8_t *fw;
-+	uint32_t fw_size, clk_sel, depth, irq_seen;
++	uint32_t fw_size;
 +	unsigned max_x, max_y;
 +	uint32_t active;
 +	int x[NVT_FINGERS], y[NVT_FINGERS];
-+	bool started, dead;
++	bool started, dead, mosi;
 +} nvt;
 +
 +#ifndef NVT_HOST_TEST
@@ -176,248 +120,78 @@ index 0000000..7059acf
 +	thread_block(THREAD_CONTINUE_NULL);
 +}
 +
-+static uint64_t
-+nvt_deadline(unsigned ms)
++/* One pin register; device accesses to TLMM stay in program order. */
++static void
++nvt_io(unsigned pin, bool high)
 +{
-+	uint64_t deadline;
-+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
-+	return deadline;
++	*(volatile uint32_t *)(nvt.tlmm + pin * 0x1000u + 4u) = high ? 2u : 0u;
 +}
 +
 +static bool
-+nvt_expired(uint64_t deadline)
++nvt_in(unsigned pin)
 +{
-+	return mach_absolute_time() > deadline;
++	return *(volatile uint32_t *)(nvt.tlmm + pin * 0x1000u + 4u) & 1u;
++}
++
++static unsigned
++nvt_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return (unsigned)(ns / NSEC_PER_MSEC);
 +}
 +#endif
 +
-+static bool
-+nvt_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
-+{
-+	for (unsigned i = 0; i < 5000; ++i) {
-+		if (!(nvt_rd(base, off) & mask)) {
-+			return true;
-+		}
-+		delay(1);
-+	}
-+	return false;
-+}
-+
-+/* drive: 0 = 2 mA, 2 = 6 mA; no pull */
++/* GPIO function, no pull, 6 mA as in the FDT */
 +static void
-+nvt_pin(unsigned pin, unsigned mux, unsigned drive, bool out)
++nvt_pin(unsigned pin, bool out)
 +{
 +	uint32_t cfg = nvt_rd(nvt.tlmm, pin * 0x1000u);
-+	cfg = (cfg & ~0x3ffu) | (mux << 2) | (drive << 6) | (out ? 0x200u : 0u);
++	cfg = (cfg & ~0x3ffu) | (2u << 6) | (out ? 0x200u : 0u);
 +	nvt_wr(nvt.tlmm, pin * 0x1000u, cfg);
 +}
 +
-+static void
-+nvt_cs(bool high)
-+{
-+	nvt_wr(nvt.tlmm, PIN_CS * 0x1000u + 4u, high ? 2u : 0u);
-+	(void)nvt_rd(nvt.tlmm, PIN_CS * 0x1000u + 4u); /* post the write */
-+	delay(1);
-+}
-+
-+static bool
-+nvt_clocks(void)
-+{
-+	static const uint32_t branches[] = {0x21004, 0x21008, 0x2100c, 0x21014, 0x213a4};
-+
-+	nvt_wr(nvt.gcc, GCC_VOTE, nvt_rd(nvt.gcc, GCC_VOTE) | GCC_VOTE_MASK);
-+	uint32_t cfg = nvt_rd(nvt.gcc, GCC_S2_RCG + 4u);
-+	uint32_t dfs = nvt_rd(nvt.gcc, GCC_S2_RCG + 0x14u);
-+	printf("SWEET NVT: gcc vote=%#x rcg cfg=%#x dfs=%#x\n",
-+	    nvt_rd(nvt.gcc, GCC_VOTE), cfg, dfs);
-+	nvt.clk_sel = 0;
-+	if (dfs & 1u) {
-+		/* The SE picks one of 8 preset levels: use the one that is plain XO. */
-+		unsigned level = 0;
-+		while (level < 8 && (nvt_rd(nvt.gcc, GCC_S2_RCG + 0x1cu + 4u * level) &
-+		    RCG_CFG_MASK) != RCG_CFG_XO) {
-+			++level;
-+		}
-+		if (level == 8) {
-+			printf("SWEET NVT: no 19.2 MHz DFS level\n");
-+			return false;
-+		}
-+		nvt.clk_sel = level;
-+	} else {
-+		nvt_wr(nvt.gcc, GCC_S2_RCG + 4u, (cfg & ~(RCG_CFG_MASK | (1u << 20))) | RCG_CFG_XO);
-+		nvt_wr(nvt.gcc, GCC_S2_RCG, nvt_rd(nvt.gcc, GCC_S2_RCG) | 1u);
-+		if (!nvt_wait_clear(nvt.gcc, GCC_S2_RCG, 1u)) {
-+			printf("SWEET NVT: clock source update timeout\n");
-+			return false;
-+		}
-+	}
-+	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
-+		if (!nvt_wait_clear(nvt.gcc, branches[i], 1u << 31)) {
-+			printf("SWEET NVT: clock branch %#x is off (%#x)\n", branches[i],
-+			    nvt_rd(nvt.gcc, branches[i]));
-+			return false;
-+		}
-+	}
-+	return true;
-+}
-+
-+static bool
-+nvt_se_init(void)
-+{
-+	uint32_t fw = nvt_rd(nvt.se, SE_FW);
-+	uint32_t tx = nvt_rd(nvt.se, SE_HW_TX), rx = nvt_rd(nvt.se, SE_HW_RX);
-+	uint32_t tx_depth = (tx >> 16) & 0x3fu, rx_depth = (rx >> 16) & 0x3fu;
-+
-+	printf("SWEET NVT: se2 fw=%#x proto=%u status=%#x tx=%#x rx=%#x fifo-off=%u\n",
-+	    fw, (fw >> 8) & 0xffu, nvt_rd(nvt.se, SE_STATUS), tx, rx,
-+	    nvt_rd(nvt.se, SE_FIFO_OFF) & 1u);
-+	if (((fw >> 8) & 0xffu) != 1u || (nvt_rd(nvt.se, SE_FIFO_OFF) & 1u) ||
-+	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
-+	    tx_depth < 4u || rx_depth < 4u) {
-+		printf("SWEET NVT: need SPI firmware in SE2 and 32-bit FIFOs\n");
-+		return false;
-+	}
-+	if (nvt_rd(nvt.se, SE_STATUS) & 0x1001u) {
-+		printf("SWEET NVT: SE2 is busy\n");
-+		return false;
-+	}
-+	/* Two words of margin: status counts lag the FIFO. */
-+	nvt.depth = (tx_depth < rx_depth ? tx_depth : rx_depth) - 2u;
-+	nvt_wr(nvt.se, SE_GSI_EN, 0);
-+	nvt_wr(nvt.se, SE_EXT_IRQ, 0);  /* polled */
-+	nvt_wr(nvt.se, SE_S_IRQ_EN, 0);
-+	nvt_wr(nvt.se, SE_IRQ_CLR, 0xffffffffu);
-+	nvt_wr(nvt.se, SE_S_IRQ_CLR, 0xffffffffu);
-+	nvt_wr(nvt.se, SE_DMA, 0);
-+	nvt_wr(nvt.se, SE_CGC, nvt_rd(nvt.se, SE_CGC) | 0x7fu);
-+	nvt_wr(nvt.se, SE_DMA_CFG, nvt_rd(nvt.se, SE_DMA_CFG) | 0xfu);
-+	nvt_wr(nvt.se, SE_OUTPUT, 0x7f);
-+	nvt_wr(nvt.se, SE_FORCE, 1);
-+	nvt_wr(nvt.se, SE_CLK_SEL, nvt.clk_sel);
-+	nvt_wr(nvt.se, SE_MCLK, (SPI_DIV << 4) | 1u);
-+	nvt_wr(nvt.se, SE_LOOPBACK, 0);
-+	nvt_wr(nvt.se, SE_CPHA, 0);
-+	nvt_wr(nvt.se, SE_CPOL, 0);
-+	nvt_wr(nvt.se, SE_CS_INV, 0);
-+	nvt_wr(nvt.se, SE_CS_SEL, 0);
-+	nvt_wr(nvt.se, SE_DELAY, 0);
-+	nvt_wr(nvt.se, SE_TRANS, nvt_rd(nvt.se, SE_TRANS) & ~1u);
-+	nvt_wr(nvt.se, SE_WORD_LEN, 8u - 4u);
-+	nvt_wr(nvt.se, SE_GRAN, 0);
-+	nvt_wr(nvt.se, SE_TX_PACK, PACK0);
-+	nvt_wr(nvt.se, SE_TX_PACK + 4u, PACK1);
-+	nvt_wr(nvt.se, SE_RX_PACK, PACK0);
-+	nvt_wr(nvt.se, SE_RX_PACK + 4u, PACK1);
-+	nvt_wr(nvt.se, SE_TX_WM, 0);
-+	nvt_wr(nvt.se, SE_RX_WM, 0);
-+	nvt_wr(nvt.se, SE_RX_RFR, rx_depth - 1u);
-+	nvt_wr(nvt.se, SE_IRQ_EN, IRQ_DONE | IRQ_ABORTED | IRQ_ERRORS);
-+	if (nvt_rd(nvt.se, SE_TX_PACK) != PACK0 || nvt_rd(nvt.se, SE_RX_PACK + 4u) != PACK1) {
-+		printf("SWEET NVT: SE2 registers do not hold their values\n");
-+		return false;
-+	}
-+	if ((nvt_rd(nvt.se, SE_TX_COUNT) & 0xfffffffu) || (nvt_rd(nvt.se, SE_RX_COUNT) & 0x1ffffffu)) {
-+		printf("SWEET NVT: SE2 FIFOs are not empty\n");
-+		return false;
-+	}
-+	return true;
-+}
-+
-+static void
-+nvt_abort(void)
-+{
-+	bool done = false;
-+
-+	nvt_wr(nvt.se, SE_CTRL, 2);
-+	for (unsigned i = 0; i < 5000 && !done; ++i) {
-+		done = (nvt_rd(nvt.se, SE_IRQ) & IRQ_ABORTED) != 0;
-+		delay(1);
-+	}
-+	for (unsigned i = 0; i < 64 && (nvt_rd(nvt.se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
-+		(void)nvt_rd(nvt.se, SE_RX);
-+	}
-+	nvt_wr(nvt.se, SE_IRQ_CLR, 0xffffffffu);
-+	if (!done || (nvt_rd(nvt.se, SE_STATUS) & 1u) || (nvt_rd(nvt.se, SE_TX_COUNT) & 0xfffffffu)) {
-+		nvt.dead = true;
-+		printf("SWEET NVT: SE2 abort failed, stopping\n");
-+	}
-+}
-+
 +/*
-+ * One transaction: command byte, then tx (or zeros), with chip select held by
-+ * GPIO throughout, so a preempted FIFO refill only pauses the clock. With rx,
-+ * full duplex; never more words in flight than the RX FIFO holds.
++ * One transaction: command byte, then tx (or zeros), chip select held low
++ * throughout. Mode 0: the IC samples MOSI on the rising edge and changes MISO on
++ * the falling one. Each edge is read back before the next one, so that both
++ * clock phases last at least one register round trip (the IC takes 9.6 MHz).
++ * Being preempted only pauses the clock.
 + */
 +static int
 +nvt_xfer(uint8_t cmd, const uint8_t *tx, uint8_t *rx, uint32_t len)
 +{
-+	uint32_t total = len + 1u, words = (total + 3u) / 4u, sent = 0, got = 0;
-+	int err = 0;
-+
 +	if (nvt.dead) {
 +		return EIO;
 +	}
-+	nvt_wr(nvt.se, SE_IRQ_CLR, 0xffffffffu);
-+	nvt_cs(false);
-+	nvt_wr(nvt.se, SE_TX_LEN, total);
-+	if (rx) {
-+		nvt_wr(nvt.se, SE_RX_LEN, total);
-+	}
-+	nvt_wr(nvt.se, SE_CMD, rx ? CMD_DUPLEX : CMD_TX);
-+	uint64_t deadline = nvt_deadline(SPI_STALL_MS);
-+	for (;;) {
-+		bool progress = false;
-+		uint32_t irq = nvt_rd(nvt.se, SE_IRQ);
-+		uint32_t used = rx ? sent - got : (nvt_rd(nvt.se, SE_TX_COUNT) & 0xfffffffu);
++	nvt_io(PIN_CS, false);
++	(void)nvt_in(PIN_CS);
++	delay(1);
++	for (uint32_t i = 0; i <= len; ++i) {
++		uint8_t out = i == 0 ? cmd : (tx ? tx[i - 1u] : 0), in = 0;
 +
-+		nvt.irq_seen |= irq;
-+		if (irq & IRQ_ERRORS) {
-+			err = EIO;
-+			break;
-+		}
-+		while (sent < words && used < nvt.depth) {
-+			uint32_t word = 0;
-+			for (uint32_t j = 0; j < 4u && sent * 4u + j < total; ++j) {
-+				uint32_t i = sent * 4u + j;
-+				uint8_t b = i == 0 ? cmd : (tx ? tx[i - 1u] : 0);
-+				word |= (uint32_t)b << (8u * j);
++		for (unsigned bit = 0; bit < 8; ++bit) {
++			bool high = (out & 0x80u) != 0;
++			out = (uint8_t)(out << 1);
++			if (high != nvt.mosi) {
++				nvt_io(PIN_MOSI, high);
++				(void)nvt_in(PIN_MOSI); /* data settles before the clock */
++				nvt.mosi = high;
 +			}
-+			nvt_wr(nvt.se, SE_TX, word);
-+			++sent;
-+			++used;
-+			progress = true;
++			nvt_io(PIN_CLK, true);
++			in = (uint8_t)((in << 1) | (nvt_in(PIN_MISO) ? 1u : 0u));
++			nvt_io(PIN_CLK, false);
++			(void)nvt_in(PIN_CLK);
 +		}
-+		if (rx) {
-+			uint32_t count = nvt_rd(nvt.se, SE_RX_COUNT) & 0x1ffffffu;
-+			while (count-- && got < words) {
-+				uint32_t word = nvt_rd(nvt.se, SE_RX);
-+				for (uint32_t j = 0; j < 4u; ++j) {
-+					uint32_t i = got * 4u + j;
-+					if (i > 0 && i < total) {
-+						rx[i - 1u] = (uint8_t)(word >> (8u * j));
-+					}
-+				}
-+				++got;
-+				progress = true;
-+			}
-+		}
-+		if ((irq & IRQ_DONE) && sent == words && (!rx || got == words)) {
-+			break;
-+		}
-+		if (progress) {
-+			deadline = nvt_deadline(SPI_STALL_MS);
-+		} else if (nvt_expired(deadline)) {
-+			err = ETIMEDOUT;
-+			break;
++		if (rx && i > 0) {
++			rx[i - 1u] = in;
 +		}
 +	}
-+	if (err) {
-+		printf("SWEET NVT: transfer cmd=%#x len=%u failed %d irq=%#x sent=%u got=%u of %u\n",
-+		    cmd, len, err, nvt_rd(nvt.se, SE_IRQ), sent, got, words);
-+		nvt_abort();
-+	}
-+	nvt_cs(true);
-+	return err;
++	delay(1);
++	nvt_io(PIN_CS, true);
++	(void)nvt_in(PIN_CS);
++	delay(1);
++	return 0;
 +}
 +
 +static int
@@ -588,7 +362,9 @@ index 0000000..7059acf
 +		uint8_t b = 0;
 +
 +		err = nvt_boot_reset();
++		unsigned start = nvt_ms();
 +		err = err ? err : nvt_sections();
++		printf("SWEET NVT: firmware sent in %u ms\n", nvt_ms() - start);
 +		err = err ? err : nvt_crc_bank(IC_ILM_DES, IC_ILM_LEN, IC_ILM_CRC, 0);
 +		err = err ? err : nvt_crc_bank(IC_DLM_DES, IC_DLM_LEN, IC_DLM_CRC, 1);
 +		err = err ? err : nvt_read(IC_CRC_EN, &b, 1);
@@ -734,21 +510,23 @@ index 0000000..7059acf
 +static void
 +nvt_bring_up(void)
 +{
-+	if (!nvt_clocks()) {
-+		return;
-+	}
-+	printf("SWEET NVT: pins irq=%#x/%#x rst=%#x/%#x cs=%#x/%#x\n",
++	printf("SWEET NVT: pins irq=%#x/%#x rst=%#x/%#x cs=%#x/%#x clk=%#x\n",
 +	    nvt_rd(nvt.tlmm, PIN_IRQ * 0x1000u), nvt_rd(nvt.tlmm, PIN_IRQ * 0x1000u + 4u),
 +	    nvt_rd(nvt.tlmm, PIN_RST * 0x1000u), nvt_rd(nvt.tlmm, PIN_RST * 0x1000u + 4u),
-+	    nvt_rd(nvt.tlmm, PIN_CS * 0x1000u), nvt_rd(nvt.tlmm, PIN_CS * 0x1000u + 4u));
-+	if (!nvt_se_init()) {
-+		return;
-+	}
-+	nvt_cs(true);                   /* latch high before it becomes an output */
-+	nvt_pin(PIN_CS, 0, 0, true);
-+	nvt_pin(PIN_MISO, 1, 2, false);
-+	nvt_pin(PIN_MOSI, 1, 2, false);
-+	nvt_pin(PIN_CLK, 1, 2, false);
++	    nvt_rd(nvt.tlmm, PIN_CS * 0x1000u), nvt_rd(nvt.tlmm, PIN_CS * 0x1000u + 4u),
++	    nvt_rd(nvt.tlmm, PIN_CLK * 0x1000u));
++	/* Set the idle levels before the pins become outputs. */
++	nvt_io(PIN_CS, true);
++	nvt_io(PIN_CLK, false);
++	nvt_io(PIN_MOSI, false);
++	nvt.mosi = false;
++	nvt_pin(PIN_CS, true);
++	nvt_pin(PIN_CLK, true);
++	nvt_pin(PIN_MOSI, true);
++	nvt_pin(PIN_MISO, false);
++	printf("SWEET NVT: pin setup cs=%#x clk=%#x mosi=%#x miso=%#x\n",
++	    nvt_rd(nvt.tlmm, PIN_CS * 0x1000u), nvt_rd(nvt.tlmm, PIN_CLK * 0x1000u),
++	    nvt_rd(nvt.tlmm, PIN_MOSI * 0x1000u), nvt_rd(nvt.tlmm, PIN_MISO * 0x1000u));
 +	if (!nvt_detect()) {
 +		printf("SWEET NVT: no supported touch IC\n");
 +		return;
@@ -769,10 +547,8 @@ index 0000000..7059acf
 +	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
 +	printf("SWEET NVT: starting in %u s, firmware %u bytes\n", delay_s, nvt.fw_size);
 +	nvt_sleep(delay_s * 1000u);
-+	nvt.gcc = ml_io_map(NVT_GCC_PA, 0x60000);
 +	nvt.tlmm = ml_io_map(NVT_TLMM_PA, 0x70000);
-+	nvt.se = ml_io_map(NVT_SE_PA, 0x4000);
-+	if (nvt.gcc && nvt.tlmm && nvt.se) {
++	if (nvt.tlmm) {
 +		nvt_bring_up();
 +	} else {
 +		printf("SWEET NVT: MMIO mapping failed\n");

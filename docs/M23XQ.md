@@ -69,10 +69,10 @@ MPIDRs, CPU_ON trapped by an EL2 stub) all six cores come up and userspace runs.
 lock screen after about 2 minutes, against up to about 20 with cpus=1. The first boot also did one-time setup, so
 not all of the gain is necessarily from the cores.
 
-## Touch (in progress, not yet run on the phone)
+## Touch (in progress)
 
 `xnu/patches/0092-m23xq-novatek-touch.patch` adds `bsd/dev/sweet_nvt.c`: the Novatek
-NT36672C on QUPv3 SE2 (SPI, FIFO, polled every 8 ms), enabled by `sweettouch=2`, started
+NT36672C, SPI over plain GPIO, polled every 8 ms, enabled by `sweettouch=2`, started
 20 s after boot (`sweettouchdelay`). The IC has no flash, so the driver uploads its firmware
 at every boot. That file is Samsung/Novatek property: take it from your own `recovery.img`
 (`vendor/firmware/nt36672_m23xq_tianma.bin`) and pass it with `tools/mkadt.py --ufs
@@ -81,3 +81,10 @@ at every boot. That file is Samsung/Novatek property: take it from your own `rec
 `shim/m23xq/test/nvt_test.c` runs the driver against a model of the bus and the IC. The model
 is written from the same vendor source, so it proves the logic, not the hardware. QEMU has
 neither device: keep `sweettouch=0` there.
+
+First run on the phone (2026-12-27): iOS still reached the lock screen, touch stayed dead. The
+driver stopped at its own check of `gcc_qupv3_wrap_0_s_ahb_clk` (`0x21008` = `0x8000000a`): the
+clock is hardware gated (bit 1), so "off" is normal while the bus is idle. The check was wrong,
+but fixing it alone would not have helped: under TWRP all traffic goes through GPI DMA (over a
+thousand `gpi_dma800000` interrupts, none from `spi_geni`), which the vendor driver only uses
+when the FIFO interface is disabled. The driver now drives the four pins as GPIO instead.

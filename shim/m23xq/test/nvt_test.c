@@ -1,4 +1,4 @@
-/* Host test of bsd/dev/sweet_nvt.c against a model of SE2 (SPI, FIFOs) and of
+/* Host test of bsd/dev/sweet_nvt.c against a model of the four SPI pins and of
  * the touch IC (paged RAM, bootloader CRC gate, event buffer).
  *   nvt_test FIRMWARE.bin */
 #include <errno.h>
@@ -13,15 +13,14 @@
 #define ARM64_BOARD_CONFIG_SWEET 1
 #define NVT_HOST_TEST 1
 typedef uintptr_t vm_offset_t;
-enum { GCC = 1, TLMM, SE };
+enum { TLMM = 1 };
 
 static uint8_t ram[0x40000];            /* IC address space */
-static uint32_t gcc[0x60000 / 4], tlmm[0x70000 / 4], se[0x1000 / 4];
-static uint32_t txf[64], rxf[64];
-static unsigned ntx, nrx, total, pos, violations, resets, boots, ticks, stall;
-static uint8_t cmd0;
+static uint32_t tlmm[0x70000 / 4];
+static unsigned pos, bits, violations, resets, boots;
+static uint8_t cmd0, in_sr, out_sr;
 static uint32_t page;
-static bool cs_low, duplex, active, running, corrupt;
+static bool cs_low, clk, mosi, running, corrupt;
 static const uint8_t *file;
 static long fsize;
 static int down[10], hx[10], hy[10], events;
@@ -52,9 +51,14 @@ static void ic_boot(void)
 	}
 }
 
-static uint8_t ic_byte(uint8_t b)       /* one full-duplex byte */
+static uint8_t next_out(void)           /* what the IC drives during byte pos */
 {
-	uint8_t out = 0xee;
+	uint32_t a = page + (cmd0 & 0x7f) + pos - 2;
+	return pos >= 2 && cmd0 != 0xff && !(cmd0 & 0x80) && a < sizeof(ram) ? ram[a] : 0xee;
+}
+
+static void ic_byte(uint8_t b)          /* one received byte */
+{
 	if (pos == 0) cmd0 = b;
 	else if (cmd0 == 0xff) { if (pos == 1) page = b << 15 | (page & 0x7f80); else if (pos == 2) page = (page & 0x7f8000) | b << 7; else bad("long page", pos); }
 	else {
@@ -63,61 +67,48 @@ static uint8_t ic_byte(uint8_t b)       /* one full-duplex byte */
 			if (a >= sizeof(ram)) bad("write outside RAM", a);
 			else if (a == 0x3f0fe) { if (b == 0x69) { resets++; running = false; memset(ram, 0x5a, 0x30000); static const uint8_t id[] = {0x0c, 0, 0, 0x72, 0x66, 3}; memcpy(ram + 0x3f004, id, 6); } else bad("reset value", b); }
 			else { ram[a] = b; if (a == 0x3f10d && b == 1) ic_boot(); }
-		} else if (pos >= 2 && a - 1 < sizeof(ram)) out = ram[a - 1];
+		}
 	}
 	pos++;
-	return out;
 }
 
-static void shift(void)                 /* move up to one FIFO word */
+static bool gpio_ok(unsigned pin, bool out)  /* GPIO function, direction, no pull */
 {
-	if (!active || !ntx || (stall && rand() % stall)) return;
-	if (duplex && nrx >= 16) { bad("RX FIFO overrun", nrx); return; }
-	uint32_t w = txf[0], r = 0;
-	memmove(txf, txf + 1, --ntx * 4);
-	for (int j = 0; j < 4 && pos < total; j++) r |= (uint32_t)ic_byte(w >> 8 * j) << 8 * j;
-	if (duplex) rxf[nrx++] = r;
-	if (pos == total) { active = false; se[0x610 / 4] |= 1; if (ntx) bad("extra TX words", ntx); }
+	uint32_t c = tlmm[pin * 0x400];
+	return !(c & 0x3f) && !!(c & 0x200) == out;
 }
 
-static uint32_t nvt_rd(vm_offset_t b, uint32_t o)
-{
-	if (b == GCC) return gcc[o / 4];
-	if (b == TLMM) return tlmm[o / 4];
-	shift();
-	switch (o) {
-	case 0x040: return active;
-	case 0x068: return 0x0102;
-	case 0xe24: case 0xe28: return 32u << 24 | 16u << 16;
-	case 0x800: return ntx;
-	case 0x804: return nrx;
-	case 0x780: { if (!nrx) { bad("RX underrun", 0); return 0; } uint32_t r = rxf[0]; memmove(rxf, rxf + 1, --nrx * 4); return r; }
-	}
-	return se[o / 4];
-}
-
+static uint32_t nvt_rd(vm_offset_t b, uint32_t o) { (void)b; return tlmm[o / 4]; }
 static void nvt_wr(vm_offset_t b, uint32_t o, uint32_t v)
 {
-	if (b == GCC) { gcc[o / 4] = o == 0x213a8 ? v & ~1u : v; return; }
-	if (b == TLMM) {
-		unsigned pin = o >> 12;
-		if (pin != 45 && pin != 46 && pin != 56 && pin != 57) bad("foreign pin", pin);
-		tlmm[o / 4] = v;
-		if (o == 57 * 0x1000 + 4) { bool low = !(v & 2); if (low == cs_low && !low && !boots) {} if (!low && active) bad("CS up during transfer", pos); if (low) pos = 0; cs_low = low; }
-		return;
-	}
-	switch (o) {
-	case 0x618: se[0x610 / 4] &= ~v; return;
-	case 0x700: if (!active) { bad("TX while idle", v); return; } if (ntx >= 16) { bad("TX overrun", ntx); return; } txf[ntx++] = v; return;
-	case 0x600: if (!cs_low) bad("command without CS", v); duplex = v >> 27 == 3; if (v >> 27 != 1 && !duplex) bad("opcode", v);
-		total = se[0x26c / 4]; if (duplex && se[0x270 / 4] != total) bad("lengths differ", total); active = true; nrx = ntx = 0; return;
-	case 0x604: active = false; ntx = 0; se[0x610 / 4] |= 32; return;
-	}
-	se[o / 4] = v;
+	unsigned pin = o >> 12;
+	(void)b;
+	if (pin != 45 && pin != 46 && pin != 56 && pin != 57) bad("foreign pin", pin);
+	tlmm[o / 4] = v;
 }
-
-static uint64_t nvt_deadline(unsigned ms) { return ticks + ms * 1000; }
-static bool nvt_expired(uint64_t d) { return ++ticks > d; }
+static bool nvt_in(unsigned pin)
+{
+	if (pin == 45) return cs_low && (out_sr & 0x80);
+	return tlmm[pin * 0x400 + 1] >> 1 & 1;
+}
+/* Mode 0 slave: take MOSI on the rising edge, move MISO on the falling one. */
+static void nvt_io(unsigned pin, bool v)
+{
+	nvt_wr(TLMM, pin * 0x1000 + 4, v ? 2 : 0);
+	if (pin == 57) {
+		if (v && cs_low && bits) bad("CS up inside a byte", bits);
+		if (!v) { if (clk) bad("CS down with clock high", 0); if (!gpio_ok(57, true) || !gpio_ok(56, true) || !gpio_ok(46, true) || !gpio_ok(45, false)) bad("pins not set up", 0); pos = bits = 0; out_sr = 0xee; }
+		cs_low = !v;
+	} else if (pin == 46) { if (clk && cs_low) bad("MOSI moved while clock high", 0); mosi = v; }
+	else if (pin == 56 && v != clk) {
+		clk = v;
+		if (!cs_low) return;
+		if (v) { in_sr = in_sr << 1 | mosi; if (++bits == 8) { ic_byte(in_sr); } }
+		else if (bits == 8) { bits = 0; out_sr = next_out(); }
+		else out_sr <<= 1;
+	}
+}
+static unsigned nvt_ms(void) { return 0; }
 static void delay(int us) { (void)us; }
 
 static void sweet_hid_touch(int f, int d, int x, int y) { events++; down[f] = d; hx[f] = x; hy[f] = y; }
@@ -156,11 +147,9 @@ int main(int c, char **v)
 {
 	FILE *f = fopen(v[c - 1], "rb"); uint8_t *d = malloc(0x40000);
 	fsize = fread(d, 1, 0x40000, f); file = d; nvt.fw = d; nvt.fw_size = fsize;
-	nvt.gcc = GCC; nvt.tlmm = TLMM; nvt.se = SE; tlmm[(57 * 0x1000 + 4) / 4] = 2;
-	gcc[(0x213a8 + 0x14) / 4] = 1; for (int i = 0; i < 8; i++) gcc[(0x213a8 + 0x1c) / 4 + i] = i == 2 ? 1 : 0x601; /* DFS, XO at level 2 */
-	stall = 3; corrupt = true;
+	nvt.tlmm = TLMM; tlmm[45 * 0x400] = tlmm[46 * 0x400] = tlmm[56 * 0x400] = 0x84; tlmm[57 * 0x400 + 1] = 2;
+	corrupt = true;
 	nvt_bring_up();
-	check("XO clock level selected", se[0x7c / 4] == 2);
 	check("refused upload was retried", resets == 4 && boots == 2);
 	check("all fingers up at the end", !down[0] && !down[1]);
 	check("script complete", step == 46);
