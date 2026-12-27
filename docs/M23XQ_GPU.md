@@ -222,3 +222,30 @@ Phone run, 2026-12-27: `stage 3 done`, iOS kept running.
   0x10e585000.
 - No fault on bank 0 or bank 4 for 30 s, RBBM_STATUS3 0, GMU alive.
 - Not tested yet: a real table walk by the GPU.
+
+## Stage 4 (patch 0098, not yet run on the phone)
+
+`sweetgpu=5 sweetgmu=6 sweetcp=N`: stages 0 to 3, then the command processor
+(new `sweet_cp.c`, from the Pixel's patches 0107 and 0108). `sweetcp=N` stops
+after step 4.N:
+
+| Step | What | First of its kind |
+|---|---|---|
+| 4.0 | reads the registers; SQE copy, 16 KiB ring and a tripwire page in GPU-GMU-MEM | |
+| 4.1 | hardware init list, each register read back | writes to the GPU block |
+| 4.2 | SQE and ring registers, CP stopped | |
+| 4.3 | `CP_SQE_CNTL = 1` on an empty ring | GPU reads memory through bank 0 |
+| 4.4 | `CP_ME_INIT` | GPU runs a packet |
+| 4.5 | markers to CP_SCRATCH_REG(7), 2.5 laps of the ring | |
+| 4.6 | a marker every 10 s for 30 s | |
+
+- Values that differ from the Pixel come from Samsung's a619 entry and
+  a6xx_start: PC_DBG_ECO_CNTL 0x18000, hang detect 0x403fffff, UCHE_CLIENT_PF 1.
+  UBWC mode 2 and highest bank bit 14 are the same.
+- The GPU stays in secure mode and writes nothing to DRAM. No clock gating,
+  CP_PROTECT or interrupts yet.
+- On a failure from 4.3 on, the SQE is halted.
+- Planned boots, as on the Pixel: `sweetcp=2`, then 4, then 6.
+
+Host test: each `sweetcp` stops where it should; a model CP checks the
+microcode, ring and packets; 19 injected failures each stop at their step.

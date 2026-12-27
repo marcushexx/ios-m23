@@ -1,5 +1,5 @@
 /*
- * Host test of the M23 GPU stages 0 to 3 (patches 0094 to 0097): the real sweet_rpmh.c and
+ * Host test of the M23 GPU stages 0 to 4 (patches 0094 to 0098): the real sweet_rpmh.c and
  * sweet_gpu.c run on fake memory, with the firmware files given as arguments
  * SQE GMU ZAP-MDT ZAP-B02 and a made-up cmd-db. MMIO writes trap: the
  * registers and the cmd-db are mapped read-only while the thread runs.
@@ -24,6 +24,7 @@ static void smmu_wr64(vm_offset_t base, uint32_t off, uint64_t val);
 #include "sweet_gpu.c"
 #include "sweet_smmu.c"
 #include "sweet_gmu.c"
+#include "sweet_cp.c"
 
 static uint8_t *rsc, *db, *qf, *ram;
 static uint64_t blob_pa[5], blob_len[5];
@@ -31,8 +32,10 @@ static uint8_t *gcc, *cc, *gmu, *cxm, *smm, *pcfg, *pseq, *gpub;
 static int fault;       /* 1 GDSC never comes up, 2 cfg_ahb off at start, 3 RCG stuck, 4 CX already on,
                          * 5 SMR refused, 6 CM3 never starts, 7 OOB not acked, 8 HFI ack error, 9 gfx3d clock dead,
                          * 10 PDC write dropped, 11 SMMU fault at CM3 start, 12 wrong gfx.lvl table,
-                         * 13 GPU SMR refused, 14 GPU bank fault, 15 GPU stalled, 16 bank 0 in use */
-static int level = 1, missing = -1, badrange = -1, stop = 0;
+                         * 13 GPU SMR refused, 14 GPU bank fault, 15 GPU stalled, 16 bank 0 in use,
+                         * 17 GBIF halt stuck, 18 address mode refused, 19 SQE fetch faults, 20 ME_INIT hangs,
+                         * 21 marker lost in batch 40, 22 stray GPU write, 23 CP_HW_FAULT in the hold */
+static int level = 1, missing = -1, badrange = -1, stop = 0, cpstop = 0;
 #define RAM_PA 0x100000000ull
 #define RAM_SZ 0x400000ull
 
@@ -48,12 +51,12 @@ vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t len)
 	if (pa == 0x3d40000u && len == 0x10000u) return (vm_offset_t)smm;
 	if (pa == 0xb290000u && len == 0x10000u) return (vm_offset_t)pcfg;
 	if (pa == 0xb490000u && len == 0x10000u) return (vm_offset_t)pseq;
-	if (pa == 0x3d00000u && len == 0x10000u) return (vm_offset_t)gpub;
+	if (pa == 0x3d00000u && (len == 0x10000u || (level >= 5 && len == 0x40000u))) return (vm_offset_t)gpub;
 	fprintf(stderr, "UNEXPECTED MAP %#lx+%#lx\n", (long)pa, (long)len); exit(3);
 }
 vm_offset_t ml_io_map_wcomb(vm_offset_t pa, vm_size_t len) { if (pa != blob_pa[4] || len != blob_len[4]) exit(3); return (vm_offset_t)ram + (pa - RAM_PA); }
 vm_offset_t ml_static_ptovirt(uint64_t pa) { return (vm_offset_t)ram + (pa - RAM_PA); }
-int PE_parse_boot_argn(const char *n, void *p, int s) { if (!strcmp(n, "sweetgpu")) { memcpy(p, &level, s); return 1; } if (!strcmp(n, "sweetgmu")) { memcpy(p, &stop, s); return 1; } return 0; }
+int PE_parse_boot_argn(const char *n, void *p, int s) { if (!strcmp(n, "sweetgpu")) { memcpy(p, &level, s); return 1; } if (!strcmp(n, "sweetcp")) { memcpy(p, &cpstop, s); return 1; } if (!strcmp(n, "sweetgmu")) { memcpy(p, &stop, s); return 1; } return 0; }
 int SecureDTLookupEntry(void *b, const char *p, DTEntry *e) { (void)b; *e = p; return kSuccess; }
 int SecureDTGetProperty(DTEntry e, const char *n, void const **v, unsigned *s)
 {
@@ -114,6 +117,7 @@ static uint8_t *walk(uint32_t sid, uint32_t va)
 /* the GPU's stream 0: bank 0, 36-bit input, 1 GiB blocks, DRAM 1:1 and nothing else */
 static void check_idmap(void)
 {
+	static int said;
 	uint8_t *cb = smm + 0x8000; uint64_t t, d; int hit = 0;
 	for (int i = 0; i < 24; i++) if (g32(smm, 0x800 + 4 * i) == 0x80000000u) { hit++; if (g32(smm, 0xc00 + 4 * i) & 0x300ff) die("stream 0 not on bank 0", i); }
 	if (hit != 1 || !(g32(cb, 0) & 1) || (g32(cb, 0x30) & 0x3f) != 28) die("GPU bank", hit);
@@ -123,7 +127,62 @@ static void check_idmap(void)
 		memcpy(&d, ram + (t - RAM_PA) + 8 * i, 8);
 		if (i >= 2 && i < 6 ? (d & 0xffffc0000000ull) != i << 30 || (d & 3) != 1 || !(d & 1 << 10) || (d & 1 << 7) : d != 0) die("1:1 entry", (uint32_t)i);
 	}
-	printf("SIM: stream 0 walks to DRAM 1:1\n");
+	if (!said++) printf("SIM: stream 0 walks to DRAM 1:1\n");
+}
+/* ---- model CP: runs the ring the way the SQE does for the packets stage 4 sends ---- */
+static int sqe_on, me_init, marks;
+static uint32_t gr(uint32_t r) { return g32(gpub, r * 4); }
+/* GPU physical = virtual through stream 0; reads only inside our memory */
+static uint8_t *gpu_mem(uint64_t a) { check_idmap(); if (a < blob_pa[4] + 0x8a000 || a >= blob_pa[4] + blob_len[4]) die("GPU fetch outside our memory", (uint32_t)a); return ram + (a - RAM_PA); }
+static uint32_t par(uint32_t v) { return !(__builtin_popcount(v) & 1); }
+static void cp_run(void)
+{
+	uint8_t *rb = gpu_mem(gr(0x800) | (uint64_t)gr(0x801) << 32); uint32_t rp = gr(0x806), wp = gr(0x807);
+	if (gr(0x802) != 0x0800020b) die("ring size", gr(0x802));
+	if (wp >= 4096) die("WPTR", wp);
+	#define NEXT() (w = g32(rb, 4 * rp), rp = (rp + 1) % 4096, w)
+	while (rp != wp) {
+		uint32_t w, h = NEXT();
+		if (h >> 28 == 7) {
+			uint32_t n = h & 0x3fff, op = h >> 16 & 0x7f, p[8];
+			if ((h >> 15 & 1) != par(n) || (h >> 23 & 1) != par(op) || op != 0x48 || n != 8 || me_init) die("PKT7", h);
+			for (int i = 0; i < 8; i++) p[i] = NEXT();
+			if (p[0] != 0x2f || p[1] != 3 || p[2] != 0x20000000 || p[3] | p[4] | p[5] | p[6] | p[7]) die("ME_INIT", p[0]);
+			if (fault == 20) { p32(gpub, 0x210 * 4, 0x5); return; }
+			me_init = 1;
+		} else if (h >> 28 == 4) {
+			uint32_t n = h & 0x7f, r = h >> 8 & 0x3ffff;
+			if ((h >> 7 & 1) != par(n) || (h >> 27 & 1) != par(r) || n != 1 || r != 0x88a || !me_init) die("PKT4", h);
+			w = NEXT(); marks++;
+			if (fault == 21 && marks > 40 * 64) continue;
+			if (fault == 22 && marks == 100) p32(gpu_mem(gr(0x800) | (uint64_t)gr(0x801) << 32), 0x4000 + 64, 1);
+			if (fault == 23 && marks > 80 * 64 + 1) p32(gpub, 0x821 * 4, 1);
+			p32(gpub, r * 4, w);
+		} else die("packet", h);
+	}
+	p32(gpub, 0x806 * 4, rp);
+}
+static void cp_wrote(uint32_t r, uint32_t v)
+{
+	static const uint16_t am[] = {0x842, 0xc01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601, 0xe00, 0xae01, 0xb601, 0xf810};
+	int okr = 0;
+	for (unsigned i = 0; i < sizeof(cp_init_list) / sizeof(cp_init_list[0]); i++) okr |= cp_init_list[i].reg == r;
+	if (okr && sqe_on) die("init list with the SQE running", r);
+	if (okr && cpstop < 1) die("init list in the survey", r);
+	if (r == 0x830 || r == 0x831 || r == 0x800 || r == 0x801 || r == 0x802 || (r == 0x807 && !sqe_on)) okr = cpstop >= 2 && !sqe_on;
+	if (r == 0x808) {
+		okr = cpstop >= 3;
+		if (v && !sqe_on) {
+			for (int i = 0; i < 12; i++) if (gr(am[i]) != 1) die("SQE start in 32-bit mode", am[i]);
+			if (gr(0x3c45)) die("SQE start with GBIF halted", 0);
+			uint8_t *m = gpu_mem(gr(0x830) | (uint64_t)gr(0x831) << 32);
+			if (memcmp(m, ram + (blob_pa[0] - RAM_PA) + 4, blob_len[0] - 4)) die("SQE microcode", 0);
+			if (fault == 19) p32(smm + 0x8000, 0x58, 2);
+		}
+		sqe_on = v;
+	}
+	if (r == 0x807 && sqe_on) { okr = cpstop >= 4; if (okr) cp_run(); }
+	if (!okr) die("unexpected GPU write", r);
 }
 static void hfi_msg(void)
 {
@@ -211,6 +270,13 @@ static void gpu_wr(vm_offset_t base, uint32_t off, uint32_t val)
 		if (b == pcfg && (val == 0x10108)) val = 0x10100;       /* as the Pixel reads it back */
 		p32(b, off, val); return;
 	}
+	if (b == gpub) {
+		uint32_t r = off / 4;
+		if (level < 5) die("GPU block write", off);
+		if (r == 0x16 || r == 0x534 || (fault == 17 && r == 0x3c45) || (fault == 18 && r == 0xae01)) { cp_wrote(r, val); return; }
+		if (r == 0xe0d) val &= ~0xfffu;         /* as on the Pixel */
+		p32(b, off, val); cp_wrote(r, val); return;
+	}
 	if (b == smm) {
 		if (off >= 0x800 && off < 0x860) { if ((fault == 5 || (fault == 13 && gpu_oob)) && val >> 31) val = 0; p32(b, off, val); return; }
 		if ((off >= 0xc00 && off < 0xc60) || off == 0x68 || off == 0x70 || off == 0) { p32(b, off, val); return; }
@@ -218,6 +284,7 @@ static void gpu_wr(vm_offset_t base, uint32_t off, uint32_t val)
 	}
 	if (b > smm && b < smm + 0x10000) {
 		if (b == smm + 0x8000 && (level < 4 || !gpu_oob)) die("write to the GPU's own bank", off);
+		if (off == 0x58 && fault == 19 && sqe_on) return;
 		if (off == 0x58) val = fault == 14 && b == smm + 0x8000 ? 2 : 0;
 		p32(b, off, val); return;
 	}
@@ -245,7 +312,9 @@ int main(int c, char **v)
 {
 	if (c > 8) fault = atoi(v[8]);
 	if (c > 9) stop = atoi(v[9]);
-	smm = pg(0x10000); pcfg = pg(0x10000); pseq = pg(0x10000); gpub = pg(0x10000);
+	if (c > 10) cpstop = atoi(v[10]);
+	smm = pg(0x10000); pcfg = pg(0x10000); pseq = pg(0x10000); gpub = pg(0x40000); p32(gpub, 0x3c46 * 4, 3); p32(gpub, 0xf400 * 4, 1); p32(gpub, 0x16 * 4, 0xdeafbead); p32(gpub, 0x17 * 4, 0xdeafbead); p32(gpub, 0x534 * 4, 0xdeafbead);
+	if (fault == 17) p32(gpub, 0x3c45 * 4, 1);
 	p32(smm, 0x20, 1u << 30 | 0xfu << 9 | 24); p32(smm, 0x24, 2u << 28 | 8); p32(smm, 0x28, 1u << 12 | 1 << 4 | 1);
 	gcc = pg(0x1f0000); cc = pg(0x9000); gmu = pg(0x31000); cxm = pg(0x1000);
 	p32(gcc, 0x45004, fault == 2 ? 1u << 31 : 1); p32(gcc, 0x52008, 0x40000201); p32(gcc, 0x4514c, 1);
