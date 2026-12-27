@@ -195,7 +195,7 @@ Stage 2 is complete.
 - Next is stage 3: SMMU bank 0 and stream 0 for the GPU itself (the Pixel's
   patch 0106).
 
-## Stage 3 (patch 0097, not yet run on the phone)
+## Stage 3 (patch 0097, works on the phone)
 
 `sweetgpu=4 sweetgmu=6`: all of stage 2, then the GPU's own SMMU bank, from the
 Pixel's patch 0106.
@@ -214,3 +214,11 @@ Pixel's patch 0106.
 Host test: levels 1 to 3 as before; level 4 passes with a model check of the
 table; a refused stream match, a busy bank, a bank fault and a stalled GPU each
 stop it. The model says nothing about the hypervisor.
+
+Phone run, 2026-12-27: `stage 3 done`, iOS kept running.
+
+- Stream 0 (SMR2) and bank 0 read back as written, so the hypervisor lets EL1
+  program the GPU's own bank: SCTLR 0x1027, TCR 0x0080201c, table at
+  0x10e585000.
+- No fault on bank 0 or bank 4 for 30 s, RBBM_STATUS3 0, GMU alive.
+- Not tested yet: a real table walk by the GPU.
