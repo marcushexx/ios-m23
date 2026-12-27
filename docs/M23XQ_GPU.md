@@ -267,7 +267,7 @@ batches of 64 landed (logged batches idle within 10 us), two ring wraps, last
 value 0x5ee723ff, RPTR = WPTR 2059, tripwire page unchanged. Hold: markers
 0x5ee72001..3 at 10, 20 and 30 s, no CP, CP_PROTECT or SMMU fault.
 
-## Stage 5 (patch 0099; 5.0 to 5.3 passed on the phone: TrustZone loads the zap)
+## Stage 5 (patch 0099; passed on the phone)
 
 `sweetgpu=6 sweetgmu=6 sweetcp=5 sweetzap=N`: stages 0 to 4 (through 4.5), then
 the zap shader (new `sweet_zap.c`, from the Pixel's patches 0109 and 0110).
@@ -310,3 +310,8 @@ PAS_MEM_SETUP(0xf0d00000, 0x1000) 0, 496 words written with 0 differing,
 PAS_AUTH_AND_RESET 0 in 2.5 ms. No fault, iOS kept running. The 5.1 write landed
 in secure mode, as on the Pixel, so 5.5's write alone will not prove that 5.4
 left secure mode; that SET_SECURE_MODE does not hang the CP will.
+
+Phone, 2026-12-27, `sweetzap=6`: **stage 5 passed.** CP_SET_SECURE_MODE 0 did not
+hang the CP (RPTR = WPTR 2069). The GPU's 18 DRAM writes landed within 10 us per
+submission with 0 of 1024 words wrong, and the 30 s hold was clean: no CP,
+CP_PROTECT or SMMU fault. The same results as the Pixel's G5c.
