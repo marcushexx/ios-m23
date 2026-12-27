@@ -58,6 +58,12 @@ BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-x/d22ap.adt')
 
 
+# The iPhone X says P3 here. MobileGestalt then answers HasExtendedColorDisplay
+# = true and CoreAnimation renders into 10-bit 'b3a8' surfaces, which neither
+# SweetFramebuffer nor tools/sweetgl can take. sRGB keeps every surface BGRA.
+PRODUCT_OVERRIDES = {'artwork-display-gamut': b'sRGB\0'}
+
+
 def d22ap_product(path=D22AP_ADT):
     """/product properties of the real D22AP tree, without the syscfg
     placeholders iBoot would fill in (flag bit set) and the node bookkeeping."""
@@ -67,7 +73,8 @@ def d22ap_product(path=D22AP_ADT):
     root, _ = adt.parse(open(path, 'rb').read())
     for c in root.children:
         if dict((k, v) for k, f, v in c.props).get('name') == b'product\0':
-            return [(k, v) for k, f, v in c.props if not f and k not in ('name', 'AAPL,phandle')]
+            return [(k, PRODUCT_OVERRIDES.get(k, v)) for k, f, v in c.props
+                    if not f and k not in ('name', 'AAPL,phandle')]
     raise SystemExit(f'{path}: no /product node')
 
 u32 = lambda *v: struct.pack('<%dI' % len(v), *v)

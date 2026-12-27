@@ -368,7 +368,7 @@ Fences, indirect buffers and the window work; the buffer self-tests had no bad p
 The hang detectors fired as intended (hardware after 265 ms, software after 2001 ms).
 430 MHz measured 430.002 MHz. No CP or SMMU fault, iOS kept running.
 
-## Stage 7: the iOS interface on the GPU (written, not built or run yet)
+## Stage 7: the iOS interface on the GPU (built, first boot failed)
 
 CoreAnimation in backboardd falls back from Metal to OpenGL ES. `libsweeteagl.dylib`
 (Mesa's freedreno plus an EAGLContext stand-in, `tools/sweetgl`) serves that through
@@ -401,3 +401,14 @@ Host tests: `gpu_test.c` passes as before with the larger window, whose page tab
 sit in XNU memory. sweetdrm's own test passes on Linux with the 619 ids (address and
 undefined-behaviour checks on). 0102, 0104, SweetGPU.cpp and the libraries have only
 been checked to apply, not compiled.
+
+**First boot, 2026-12-27: failed, only console text.** Stages 0 to 6 passed, the library
+loaded in backboardd, opened SweetGPU and created its context ("FD619"). CoreAnimation
+then made its screen surfaces in the 10-bit format `b3a8`, which the library refuses, so
+the framebuffer was incomplete and backboardd crashed in a loop. No GPU work was sent.
+
+Cause, read from the 16.7.16 QuartzCore and libMobileGestalt: `CADeviceUseCIF10` takes
+MobileGestalt's `HasExtendedColorDisplay`, which is true when `/product`
+`artwork-display-gamut` is `P3`. That is the iPhone X's value, copied by mkadt.py.
+mkadt.py now writes `sRGB`, which should keep the surfaces BGRA. A boot-image-only change:
+the kernel, the library and the command line stay the same. Not run on the phone yet.
