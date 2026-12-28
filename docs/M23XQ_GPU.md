@@ -665,3 +665,19 @@ spacing. It now copies them and swizzles. Not built or run yet.
 Phone (blank) and Settings > General > About (does not open; Settings is blank when opened again) neither crash nor ask for
 Metal. Cause unknown. `m23-gpu8c-boot.img` has `sweetsample=MobilePhone,Preferences`: their thread stacks go to the log
 90, 210 and 330 s after boot. Only Preferences may use Metal there.
+
+## Memory speed (patch 0113)
+
+The GPU already runs at 565 MHz (measured at start), but nothing in the port voted for DRAM or
+system cache bandwidth. `0113-m23xq-memory-speed.patch` votes the maximum on MC0, SH0 and ACV through
+RPMh, once at start; Linux's drivers for this SoC use the same names, command format and limits. The
+idea and values come from ios-sweet (DanaTheScripterAlt 0169, from HackiOS, MIT). `sweetddr=0` turns
+it off. The log line `SWEET DDR:` has one core's read speed before and after.
+
+Whether this is what makes frames late is not proven: the owner found the run with Metal for three
+apps slightly less smooth, and its log has 26 late GPU waits against 1 in an earlier run, with
+different scrolling. The memory stays at full speed all the time, so the phone may get warmer
+and use more battery. Test: `shim/m23xq/test/ddr_test.c` (7 cases pass). Not built or run on the phone yet.
+
+The black Phone app is probably the case in NOTES.md: its main thread waits for voicemail, which needs
+the modem. Not confirmed here; `m23-gpu8c-boot.img` would show it.

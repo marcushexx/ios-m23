@@ -1,0 +1,205 @@
+From: m23xq port
+Subject: [PATCH] m23xq: ask for full memory speed
+
+Nothing voted for DRAM or system cache bandwidth. Vote MC0, SH0 and ACV once
+at start (sweetddr=0 turns it off) and log the read speed before and after.
+
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 9cc4e0c..1be89f4 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -8,7 +8,9 @@
+ #include <sys/systm.h>
+ #include <sys/errno.h>
+ #include <kern/clock.h>
++#include <kern/kalloc.h>
+ #include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+@@ -215,9 +217,17 @@ rh_free(unsigned t)
+ 	    !(rh_read(rh_tcs, RH_IRQ_STATUS) & (1u << t));
+ }
+ 
++/*
++ * One transaction of n commands at address + offsets[c]. mask covers the
++ * resource's own registers: 15 for a regulator, 3 for a BCM.
++ */
+ static int
+-rh_send(uint32_t address, unsigned mv)
++rh_send_cmds(uint32_t address, uint32_t mask, unsigned n, const uint32_t *offsets, const uint32_t *values)
+ {
++	const uint32_t cmds = (1u << n) - 1u;
++	if (n == 0 || n > 3) {
++		return EINVAL;
++	}
+ 	int chosen = -1;
+ 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
+ 		uint32_t b = t * RH_TCS_STRIDE;
+@@ -230,8 +240,8 @@ rh_send(uint32_t address, unsigned mv)
+ 		}
+ 		for (unsigned c = 0; c < rh_ncpt; ++c) {
+ 			if ((enabled & (1u << c)) &&
+-			    (rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE) & ~15u) == address) {
+-				printf("SWEET RPMH: conflicting inherited L11C request in TCS%u\n", t);
++			    (rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE) & ~mask) == address) {
++				printf("SWEET RPMH: conflicting inherited request in TCS%u\n", t);
+ 				return EBUSY;
+ 			}
+ 		}
+@@ -263,11 +273,8 @@ rh_send(uint32_t address, unsigned mv)
+ 	}
+ 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
+ 	rh_poisoned = true;
+-	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
+-	const uint32_t offsets[3] = {0, 8, 4};
+-	const uint32_t values[3] = {mv, 7, 1};
+-	printf("SWEET RPMH: TCS%u ACTIVE %u mV mode=7 enable=1 irq-enable=%#x\n", t, mv, irq_en);
+-	for (unsigned c = 0; c < 3; ++c) {
++	printf("SWEET RPMH: TCS%u ACTIVE %#x: %u command(s), first %#x, irq-enable=%#x\n", t, address, n, values[0], irq_en);
++	for (unsigned c = 0; c < n; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+ 		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+ 		    !rh_sync(cmd + RH_ADDR, address + offsets[c]) ||
+@@ -275,7 +282,7 @@ rh_send(uint32_t address, unsigned mv)
+ 			return EIO;
+ 		}
+ 	}
+-	if (!rh_sync(b + RH_WAIT, 7) || !rh_sync(b + RH_ENABLE, 7) ||
++	if (!rh_sync(b + RH_WAIT, cmds) || !rh_sync(b + RH_ENABLE, cmds) ||
+ 	    !rh_sync(b + RH_CONTROL, 0) || !rh_sync(b + RH_CONTROL, RH_AMC_EN)) {
+ 		return EIO;
+ 	}
+@@ -286,7 +293,7 @@ rh_send(uint32_t address, unsigned mv)
+ 		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
+ 		idle = rh_read(rh_tcs, b + RH_STATUS);
+ 		bool complete = true;
+-		for (unsigned c = 0; c < 3; ++c) {
++		for (unsigned c = 0; c < n; ++c) {
+ 			status[c] = rh_read(rh_tcs, b + RH_CMD_STATUS + c * RH_CMD_STRIDE);
+ 			complete &= status[c] != 0xffffffffu &&
+ 			    (status[c] & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE);
+@@ -317,10 +324,19 @@ rh_send(uint32_t address, unsigned mv)
+ 		return EIO;
+ 	}
+ 	rh_poisoned = false;
+-	printf("SWEET RPMH: L11C ACTIVE vote complete (rail voltage requires hardware verification)\n");
++	printf("SWEET RPMH: ACTIVE vote %#x complete\n", address);
+ 	return 0;
+ }
+ 
++static int
++rh_send(uint32_t address, unsigned mv)
++{
++	/* voltage, mode, enable: HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
++	const uint32_t offsets[3] = {0, 8, 4};
++	const uint32_t values[3] = {mv, 7, 1};
++	return rh_send_cmds(address, 15u, 3, offsets, values);
++}
++
+ int
+ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ {
+@@ -528,4 +544,81 @@ sweet_rpmh_cmddb_query(const char *res, unsigned slave, uint32_t *addr, unsigned
+ 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+ 	return error;
+ }
++
++/*
++ * m23xq: memory speed. Nothing in this port asks for DRAM or system cache
++ * bandwidth, so both stay where the boot firmware left them, for the CPUs and
++ * the GPU. Linux votes on the "MC0" (memory controller), "SH0" (system cache)
++ * and "ACV" bus clock managers (drivers/interconnect/qcom/sm6350.c and
++ * bcm-voter.c, this SoC): commit << 30 | valid << 29 | average << 14 | peak,
++ * each number clamped to 0x3fff; RPMh then picks the highest speed there is.
++ * ACV takes the apps bit, 8. The idea and the values are ios-sweet's
++ * (DanaTheScripterAlt 0169, from HackiOS ddr_raise(), MIT). A bus clock
++ * manager takes one command, a regulator three.
++ *
++ * On by default. sweetddr=0 leaves the memory alone, sweetddr=2..0x3fff votes
++ * that number instead. The log has the read speed before and after.
++ */
++#define DDR_VOTE_MAX    0x3fffu
++#define DDR_TEST_SIZE   (4u << 20)      /* past L3 and the system cache */
++
++static int
++rh_bcm(const char *res, uint32_t x, uint32_t y)
++{
++	const uint32_t zero = 0, vote = 1u << 30 | 1u << 29 | x << 14 | y;
++	uint32_t address = 0;
++	int error = sweet_rpmh_cmddb_query(res, RH_BCM, &address, NULL, 0, NULL);
++
++	if (error) {
++		return error;
++	}
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	error = rh_poisoned ? EIO : rh_send_cmds(address, 3u, 1, &zero, &vote);
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
++/* MB/s of reading buf eight times, 0 if the clock did not move */
++static uint32_t
++ddr_read_speed(const volatile uint64_t *buf)
++{
++	uint64_t t0 = mach_absolute_time(), sum = 0, ns;
++	for (unsigned pass = 0; pass < 8; pass++) {
++		for (size_t i = 0; i < DDR_TEST_SIZE / sizeof(*buf); i += 8) {
++			sum += buf[i];
++		}
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	__asm__ volatile ("" : : "r" (sum));
++	return ns ? (uint32_t)(8ull * DDR_TEST_SIZE * 1000u / ns) : 0;
++}
++
++void sweet_rpmh_ddr_init(void);
++void
++sweet_rpmh_ddr_init(void)
++{
++	uint32_t vote = 1;
++
++	(void)PE_parse_boot_argn("sweetddr", &vote, sizeof(vote));
++	if (vote == 0 || vote > DDR_VOTE_MAX) {
++		printf("SWEET DDR: memory speed left alone (sweetddr=%u)\n", vote);
++		return;
++	}
++	if (vote == 1) {
++		vote = DDR_VOTE_MAX;
++	}
++	uint64_t *buf = kalloc_data(DDR_TEST_SIZE, Z_WAITOK_ZERO);
++	uint32_t before = buf ? ddr_read_speed(buf) : 0;
++	const int mc0 = rh_bcm("MC0", vote, vote);
++	const int sh0 = rh_bcm("SH0", vote, vote);
++	const int acv = rh_bcm("ACV", 0, 8);
++	uint32_t after = buf ? ddr_read_speed(buf) : 0;
++	if (buf) {
++		kfree_data(buf, DDR_TEST_SIZE);
++	}
++	printf("SWEET DDR: vote %#x: MC0 %d, SH0 %d, ACV %d; one core reads %u MB/s, %u before\n", vote, mc0, sh0, acv,
++	    after, before);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 84cf64e..392f2b7 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -53,6 +53,7 @@ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_cpufreq_init(void);
++extern void sweet_rpmh_ddr_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_gpu_init(void);
+ 
+@@ -662,6 +663,7 @@ sweet_ufs_init(void)
+ 	sweet_keys_init();
+ 	sweet_touch_init();
+ 	sweet_cpufreq_init();
++	sweet_rpmh_ddr_init();
+ 	sweet_usb_probe();
+ 	sweet_gpu_init();
+ 	return 0;
