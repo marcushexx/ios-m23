@@ -699,8 +699,18 @@ stripe_drop(struct stripe_entry *e)
  * the writer's stride instead of importing it, and copies it again on a later
  * bind when its seed or its bytes changed. Surfaces this process renders into
  * (attachImage) keep the real stride. SWEETEAGL_ROWFIX=0 turns this off.
+ *
+ * G8c: client images whose format CA's GL renderer has no GL enums for come
+ * through attachImage too, on a surface without a pixel format
+ * (GLESContext::attach_surface_texture in the iOS 16.7.16 QuartzCore). At 4
+ * bytes a pixel that is CA format 0xf, made from a 32-bit little-endian CGImage
+ * with alpha last: A B G R in memory (0x10: the same without alpha). Read as
+ * BGRA a black template icon has alpha 0, which is why tab bar icons, the back
+ * chevron and the sign-in picture were missing. They are copied like the
+ * others, whatever their rows, and swizzled. FOURCC_ABGR is ours, for that.
  */
-#define ROWFIX_SURFACES         64
+#define FOURCC_ABGR             0x41424752u     /* 'ABGR' */
+#define ROWFIX_SURFACES         128
 #define ROWFIX_MAX_BYTES        (4u << 20)
 #define ROWFIX_COMPARE          (64u << 10)     /* up to this size the bytes are compared too, not only the seed */
 #define ROWFIX_COMPARE_NS       100000000ull
@@ -714,6 +724,7 @@ struct rowfix_entry {
 	uint32_t sid, seed;
 	unsigned w, h, ws, bpe;
 	GLenum fmt;
+	uint32_t fourcc;
 	uint8_t *copy, *fresh;          /* the bytes last uploaded; a second buffer to compare (small ones only) */
 	size_t bytes;
 	uint64_t compared_ns;
@@ -770,6 +781,31 @@ rowfix_find(struct sweetgl_context *gl, unsigned tex)
 	return NULL;
 }
 
+/* bytes A B G R uploaded or imported as B G R A: opaque if the first byte is unused (all 0, colours are not) */
+static void
+abgr_swizzle(bool opaque)
+{
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_ALPHA);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_RED);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_GREEN);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, opaque ? GL_ONE : GL_BLUE);
+}
+
+static bool
+abgr_unused_alpha(const uint8_t *p, unsigned w, unsigned h, unsigned stride)
+{
+	bool colour = false;
+	for (unsigned y = 0; y < h; y++, p += stride) {
+		for (unsigned x = 0; x < w; x++) {
+			if (p[4 * x] != 0) {
+				return false;
+			}
+			colour |= (p[4 * x + 1] | p[4 * x + 2] | p[4 * x + 3]) != 0;
+		}
+	}
+	return colour;
+}
+
 static void
 rowfix_drop(struct rowfix_entry *e)
 {
@@ -783,6 +819,9 @@ rowfix_drop(struct rowfix_entry *e)
 static GLenum
 rowfix_format(uint32_t fourcc, size_t bpe)
 {
+	if (fourcc == FOURCC_ABGR && bpe == 4) {
+		return GL_BGRA_EXT;
+	}
 	if ((fourcc == SWEETGL_FOURCC_BGRA || fourcc == SWEETGL_FOURCC_RGBA) && bpe == 4) {
 		return fourcc == SWEETGL_FOURCC_BGRA ? GL_BGRA_EXT : GL_RGBA;
 	}
@@ -833,6 +872,9 @@ rowfix_upload(struct rowfix_entry *e, bool sub)
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+	}
+	if (e->fourcc == FOURCC_ABGR) {
+		abgr_swizzle(abgr_unused_alpha(e->copy, e->w, e->h, e->ws));
 	}
 	glPixelStorei(GL_UNPACK_ALIGNMENT, align);
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, rl);
@@ -888,8 +930,11 @@ rowfix_bind(struct sweetgl_context *gl, unsigned tex, IOSurfaceRef surf, uint32_
 		return false;
 	}
 	unsigned ws = (unsigned)((sw * bpe + 31) & ~(size_t)31);
+	if (fourcc == FOURCC_ABGR && ws > stride) {
+		ws = stride;
+	}
 	size_t bytes = (size_t)ws * h;
-	if (ws >= stride || bytes > ROWFIX_MAX_BYTES) {
+	if ((ws >= stride && fourcc != FOURCC_ABGR) || bytes > ROWFIX_MAX_BYTES) {
 		return false;
 	}
 	struct rowfix_entry *e = NULL;
@@ -912,7 +957,7 @@ rowfix_bind(struct sweetgl_context *gl, unsigned tex, IOSurfaceRef surf, uint32_
 		return false;
 	}
 	CFRetain(surf);
-	*e = (struct rowfix_entry){ gl, tex, surf, sid, IOSurfaceGetSeed(surf), w, h, ws, (unsigned)bpe, fmt, copy, fresh,
+	*e = (struct rowfix_entry){ gl, tex, surf, sid, IOSurfaceGetSeed(surf), w, h, ws, (unsigned)bpe, fmt, fourcc, copy, fresh,
 	    bytes, sweetdrm_now_ns() };
 	rowfix_live++;
 	GLenum err = GL_NO_ERROR;
@@ -923,8 +968,9 @@ rowfix_bind(struct sweetgl_context *gl, unsigned tex, IOSurfaceRef surf, uint32_
 	static unsigned logged;
 	if (logged < ROWFIX_LOG_MAX) {
 		logged++;
-		sweetdrm_say("7.7 eagl: texImageIOSurface surface %u %ux%u (surface width %zu, bpe %zu) stride %u: copied at "
-		    "writer stride %u (G8b) into tex %u: %s, err 0x%04x", sid, w, h, sw, bpe, stride, ws, tex,
+		sweetdrm_say("7.7 eagl: %s surface %u %ux%u (surface width %zu, bpe %zu) stride %u: copied at "
+		    "writer stride %u (G8b) into tex %u: %s, err 0x%04x",
+		    fourcc == FOURCC_ABGR ? "ABGR image" : "texImageIOSurface", sid, w, h, sw, bpe, stride, ws, tex,
 		    read ? "ok" : "read FAILED", err);
 		if (read && err == GL_NO_ERROR) {
 			rowfix_say_layout(e, stride, sw);
@@ -1902,6 +1948,10 @@ static void
 set_swizzle(uint32_t fourcc)
 {
 	GLint s[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
+	if (fourcc == FOURCC_ABGR) {
+		abgr_swizzle(false);
+		return;
+	}
 	if (fourcc == SWEETGL_FOURCC_LA08) {
 		s[0] = s[1] = s[2] = GL_RED;
 		s[3] = GL_GREEN;
@@ -1946,7 +1996,7 @@ bind_iosurface(id self, GLenum target, IOSurfaceRef surf, unsigned width, unsign
 	GLint bound = 0;
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
 	bool copied = false;
-	if (strcmp(how, "texImageIOSurface") == 0) {
+	if (strcmp(how, "texImageIOSurface") == 0 || fourcc == FOURCC_ABGR) {
 		GLenum pending = glGetError();
 		copied = rowfix_bind(p->gl, (unsigned)bound, surf, sid, width, height, fourcc, stride);
 		if (pending != GL_NO_ERROR) {
@@ -1964,7 +2014,8 @@ bind_iosurface(id self, GLenum target, IOSurfaceRef surf, unsigned width, unsign
 		}
 	}
 	struct sweetgl_image *img = copied ? NULL : sweetgl_image_from_iosurface(display, sid,
-	    IOSurfaceGetBaseAddress(surf), width, height, stride, fourcc);
+	    IOSurfaceGetBaseAddress(surf), width, height, stride,
+	    fourcc == FOURCC_ABGR ? SWEETGL_FOURCC_BGRA : fourcc);
 	if (img) {
 		/* an error pending from the client's own calls would be mistaken for ours: log it, drop it */
 		GLenum before = glGetError(), e;
@@ -2031,10 +2082,10 @@ m_attachImage(id self, SEL _cmd, NSUInteger target, IOSurfaceRef surf, BOOL inve
 	if (inverted) {
 		sweetdrm_say("7.5 eagl: attachImage: invertedRender YES is drawn upright");
 	}
-	/* CA's own small render targets carry no pixel format (G6t: 24x28, 4 bytes per element) */
+	/* no pixel format: not a render target but a client image, A B G R (G8c, above) */
 	uint32_t fourcc = IOSurfaceGetPixelFormat(surf);
 	if (fourcc == 0 && IOSurfaceGetBytesPerElement(surf) == 4) {
-		fourcc = SWEETGL_FOURCC_BGRA;
+		fourcc = FOURCC_ABGR;
 	}
 	return bind_iosurface(self, (GLenum)target, surf, (unsigned)IOSurfaceGetWidth(surf),
 	    (unsigned)IOSurfaceGetHeight(surf), fourcc, "attachImage");

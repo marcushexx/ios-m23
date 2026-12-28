@@ -652,3 +652,16 @@ The user reports Photos now opens (patch 0111, the sandbox tokens; it had no Met
 the bottom bar icons in Photos and Phone and the iCloud sign-in icon in Settings. Cause unknown. Phone makes two
 LA08 surfaces, Photos none, so that format does not explain both. Next: `m23-gpu8b-boot.img`, the same kernel
 with `sweetmetal_procs=Preferences,MobileSlideShow,MobilePhone`.
+
+## Missing icons: A B G R images
+
+**Phone, 2026-12-28, `m23-gpu8b-boot.img`:** the icons are still missing. Only Photos opened Metal and it submitted
+nothing, so they do not depend on it. The missing ones (Photos' four tab bar icons, the 180x179 sign-in picture, the back
+chevron) are the surfaces CA binds with `attachImage`. It does that when its GL renderer has no enums for the image's
+format; at 4 bytes a pixel that is CA format 0xf, bytes A B G R (`attach_surface_texture`, `image_parameters` and
+`coregraphics_image_format` in QuartzCore). The library read them as BGRA, so black icons had alpha 0, and at the wrong row
+spacing. It now copies them and swizzles. Not built or run yet.
+
+Phone (blank) and Settings > General > About (does not open; Settings is blank when opened again) neither crash nor ask for
+Metal. Cause unknown. `m23-gpu8c-boot.img` has `sweetsample=MobilePhone,Preferences`: their thread stacks go to the log
+90, 210 and 330 s after boot. Only Preferences may use Metal there.
