@@ -601,7 +601,7 @@ faults. Its boot-arg `sweetmetal_procs=` offers the device only to named process
 Metal while backboardd keeps our OpenGL. To do: its kernel interface (0082, 0083 and later) against
 our SweetGPU service, the Adreno 619's settings, and a build on GitHub.
 
-**Step 1, written, not built or run on the phone:** `tools/sweetmetal` puts our `sweetdrm` under the
+**Step 1:** `tools/sweetmetal` puts our `sweetdrm` under the
 driver in place of its own kernel layer, so its kernel patches are not needed. Patch 0112 publishes
 the plug-in (`sweetmetal=1`) and lets the processes in `sweetmetal_procs=` open SweetGPU. First only
 `metaltest`, a program that draws off screen and logs PASS or FAIL per feature; apps after that.
@@ -615,6 +615,13 @@ Open points:
 - `CAMetalLayer` (games, Camera) uses the donor's own surface requests in `redwooddrawable.m`,
   which are not connected.
 - IOSurfaces whose rows we repack (patch 0106) are not handled here.
+
+**First try on the phone: no interface.** backboardd crashed on every start, so nothing was drawn.
+It is not in `sweetmetal_procs`, and the plug-in refused it by releasing a device it had not
+initialised; iOS 16.7.16's `-[_MTLDevice dealloc]` then calls `dispatch_release(NULL)`. Fixed in
+`driver-patches/0100`: refuse without the release. `_MTLRegisterDevices` skips a nil device (checked
+in its code). `metaltest` was killed at the default daemon memory limit while the driver opened, before
+its first result; it now raises its limit to 1024 MB. Without `sweetmetal=1` neither can happen.
 
 **Photos:** patch 0111 answers sandbox extension issue and consume (`sweetsbext=0` turns it off).
 

@@ -16,6 +16,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 #import <dirent.h>
+#import <errno.h>
 #import <pwd.h>
 #import <setjmp.h>
 #import <signal.h>
@@ -1897,10 +1898,32 @@ t33(void)
 
 typedef struct { const char *name; int (*fn)(void); unsigned timeout; } Test;
 
+/*
+ * M23: launchd starts this with the small default daemon limit, and compiling shaders went
+ * over it (jetsam, per-process limit). Root may raise its own; private calls, no SDK header.
+ */
+extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+
+static void
+raise_memlimit(void)
+{
+	struct {
+		int32_t active;
+		uint32_t active_attr;
+		int32_t inactive;
+		uint32_t inactive_attr;
+	} p = { 1024, 1, 1024, 1 };             /* MB, fatal */
+	int r = memorystatus_control(7 /* SET_MEMLIMIT_PROPERTIES */, getpid(), 0, &p, sizeof(p));
+
+	say("memory limit 1024 MB: %s", r == 0 ? "set" : strerror(errno));
+}
+
+
 int
 main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	raise_memlimit();
 	int nruns = 1;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--delay") == 0) {

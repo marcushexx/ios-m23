@@ -1,0 +1,21 @@
+M23: do not release the device that refuses a process; -[_MTLDevice dealloc] on iOS 16.7.16
+passes the queues its init would have made to dispatch_release() without a NULL check.
+
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+index 833555d..9110c87 100644
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -3167,9 +3167,11 @@ rw_exc_install(void)
+ {
+ 	/* Before anything else, and before [super init]: a refused process gets nil from an
+ 	 * object that was only allocated -- no gpu client, no compiler library, no retained
+-	 * port -- and Metal's discovery skips a nil device. */
++	 * port -- and Metal's discovery skips a nil device.
++	 * Not released: iOS 16's -[_MTLDevice dealloc] calls dispatch_release() on queues only
++	 * its init makes, without a NULL check, and crashed every refused process. Discovery
++	 * runs once, so this leaves one empty object per process. */
+ 	if (!rw_process_allowed()) {
+-		[self release];
+ 		return nil;
+ 	}
+ 
