@@ -474,3 +474,16 @@ by iOS yet). Boot argument `sweetcpumhz=1517` asks for 1516.8 MHz and L3 940.8 M
 vendor's pairing). The clock the bootloader leaves is not known yet; the log will show it.
 `shim/m23xq/test/cpufreq_test.c` covers the choices on fake registers. Not built by the
 workflow or run on the phone yet. Heat: only the hardware limiter protects the cores here.
+
+**Phone, `m23-gpu7f-boot.img` (0108, sweetcpumhz=1517):** no stall, no white screen. The
+clock was not the cause of the slow scrolling: the bootloader already leaves CPUs 0-5 at
+1516.8 MHz (counted 1516 MHz) and L3 at 1209.6 MHz, so the driver changed nothing. CPUs 6-7
+are not started (enable reads 0x2, row 0).
+
+While scrolling: at most 83 presents in 5 s (about 17 a second) with backboardd using 5.4 s
+of CPU in 5 s. Per frame that is about 105 draw calls and 17 submits. Of the 5 s, GL calls
+take 4.2 s (draws 3.0 s, submits 1.1 s including 0.7 s of cache cleaning); waiting for the
+GPU is near zero. The GPU is not the limit, one small core is. Options: the top small level
+(1804.8 MHz, +19 % clock); CPUs 6-7, which Linux rates 1024 against 452 per core, with
+backboardd kept on them (the Pixel port runs all 8 but treats them as equal); fewer or
+cheaper submits.
