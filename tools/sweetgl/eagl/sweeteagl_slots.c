@@ -19,6 +19,7 @@
 
 #include "sweeteagl.h"
 #include "sweetdrm.h"
+#include "sweeteagl_effects.h"
 
 #define CTX     void *ctx __attribute__((unused))
 
@@ -957,6 +958,10 @@ fb_before_draw(void)
  * texture into a target of at most half the panel. The filter's effect is
  * missing, but its content is no longer: on the phone such passes, among them
  * a 763x413 one, left their layer transparent. =1 all, =0 none.
+ * The effects sweeteagl_effects.h knows (20, 45, 53) are drawn in full, at any
+ * size, once their values have been seen. 61 (a last brightness correction)
+ * and 66 (noise against banding) are left out on purpose: nothing is missing
+ * without them, and a wrong full-screen pass would cover the picture.
  */
 #define FALLBACK_MAX_PIXELS     (1125 * 2436 / 2)
 #define FALLBACK_FBS            32u
@@ -976,6 +981,8 @@ static struct {
 	struct sweetgl_context *gl;
 	GLuint prog;
 	GLint mvp, tex, textured, rect, usecol;
+	GLuint fx[3];                   /* FX_MATRIX, FX_VIBRANT, FX_HOMEBAR; 0 until first used */
+	unsigned fx_tried;
 } fallback_prog[FALLBACK_CTXS];
 
 static const char fallback_vs[] =
@@ -1051,7 +1058,7 @@ fallback_shader(GLenum type, const char *src)
 }
 
 /* our program on the current Mesa context, made on first use; NULL if it does not build */
-static const void *
+static typeof(&fallback_prog[0])
 fallback_program(void)
 {
 	struct sweetgl_context *gl = sweetgl_get_current();
@@ -1092,14 +1099,99 @@ fallback_program(void)
 	return &fallback_prog[i];
 }
 
+/* effect k's program (0 matrix, 1 vibrancy, 2 home bar), made on first use; 0 if it does not build */
+static GLuint
+effect_program(typeof(&fallback_prog[0]) fp, unsigned k)
+{
+	static const char *const src[] = { fx_fs_matrix, fx_fs_vibrant, fx_fs_homebar };
+	if (fp->fx[k] != 0 || (fp->fx_tried & 1u << k) != 0) {
+		return fp->fx[k];
+	}
+	fp->fx_tried |= 1u << k;
+	GLuint vs = fallback_shader(GL_VERTEX_SHADER, fallback_vs), fs = fallback_shader(GL_FRAGMENT_SHADER, src[k]);
+	GLuint p = glCreateProgram();
+	glAttachShader(p, vs);
+	glAttachShader(p, fs);
+	glLinkProgram(p);
+	glDeleteShader(vs);
+	glDeleteShader(fs);
+	GLint ok = 0;
+	glGetProgramiv(p, GL_LINK_STATUS, &ok);
+	sweetdrm_say("7.7 effect %u: program %u %s", k, p, ok ? "ready" : "does not link");
+	if (!ok) {
+		glDeleteProgram(p);
+		return 0;
+	}
+	return fp->fx[k] = p;
+}
+
+/* bind the program and values of CA's effect id; false leaves the draw to the plain copy */
+static bool
+effect_bind(typeof(&fallback_prog[0]) fp, const struct fx_obj *o, unsigned id, const GLfloat *mvp)
+{
+	unsigned k = id == FX_MATRIX ? 0 : id == FX_VIBRANT ? 1 : 2;
+	GLint tex1 = 0, act = GL_TEXTURE0;
+	if (id == FX_HOMEBAR) {                 /* its colour map has to be there */
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+		glActiveTexture(GL_TEXTURE1);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex1);
+		glActiveTexture((GLenum)act);
+		if (tex1 == 0) {
+			return false;
+		}
+	}
+	GLuint p = effect_program(fp, k);
+	if (p == 0) {
+		return false;
+	}
+	GLfloat tm[4], bar[8] = { 0 };
+	memcpy(tm, (const char *)fx_ptr(o->obj, FX_OBJ_STATE) + FX_STATE_TEXMAT, sizeof(tm));
+	GLboolean blend = glIsEnabled(GL_BLEND);
+	glUseProgram(p);
+	glUniformMatrix4fv(glGetUniformLocation(p, "mvp"), 1, GL_FALSE, mvp);
+	glUniform1i(glGetUniformLocation(p, "tex"), 0);
+	glUniform1i(glGetUniformLocation(p, "rect"), id != FX_MATRIX);  /* filter passes: texcoords in texels */
+	glUniform4fv(glGetUniformLocation(p, "texmat"), 1, tm);
+	if (id == FX_HOMEBAR) {
+		memcpy(bar, o->u[0], 4 * sizeof(*bar));
+		bar[4] = o->u[1][0];
+		bar[5] = o->u[2][0];
+		glUniform4fv(glGetUniformLocation(p, "m"), 2, bar);
+		glUniform1i(glGetUniformLocation(p, "map"), 1);
+	} else {
+		glUniform4fv(glGetUniformLocation(p, "m"), 5, o->u[0]);
+	}
+	if (id == FX_VIBRANT) {
+		glUniform1i(glGetUniformLocation(p, "over"), !blend);
+		_mesa_FramebufferFetchBarrierEXT();     /* it reads what is under it */
+	}
+	static unsigned drawn[3];
+	if (++drawn[k] <= 4u || (drawn[k] & (drawn[k] - 1u)) == 0) {
+		const GLfloat *u = o->u[0];
+		sweetdrm_say("7.7 effect id %u, draw %u: blend %d, texmat %g %g %g %g, values %.3g %.3g %.3g %.3g / "
+		    "%.3g %.3g %.3g %.3g / %.3g %.3g", id, drawn[k], blend, tm[0], tm[1], tm[2], tm[3], u[0], u[1], u[2],
+		    u[3], u[12], u[13], u[14], u[15], id == FX_HOMEBAR ? bar[4] : u[16], id == FX_HOMEBAR ? bar[5] : u[19]);
+	}
+	return true;
+}
+
 /* before a draw (GL lock held): if no program is bound, bind ours; returns whether it did */
 static bool
-fallback_begin(void)
+fallback_begin(const void *ctx)
 {
 	if (fb_prog != 0 || !want_valid || !fallback_on()) {
 		return false;
 	}
-	if (fallback_on() == 2) {
+	/* CA's own record of the function being drawn, where we have it: the noted key may be an earlier one */
+	const struct fx_obj *fo = fx_find(ctx);
+	if (fo != NULL) {
+		uint16_t target;
+		memcpy(&target, (const char *)fx_ptr(fo->obj, FX_OBJ_STATE) + FX_STATE_TARGET, sizeof(target));
+		want_id = fx_state_id(fo);
+		want_target = target;
+	}
+	bool effect = fo != NULL && want_target == GL_TEXTURE_2D && fx_ready(fo, want_id);
+	if (fallback_on() == 2 && !effect) {
 		GLint v[4] = { 0 };
 		glGetIntegerv(GL_VIEWPORT, v);
 		if (want_target != GL_TEXTURE_2D || want_id < 26u || want_id > 45u ||
@@ -1117,7 +1209,7 @@ fallback_begin(void)
 	if (pend != GL_NO_ERROR && held_error == GL_NO_ERROR) {
 		held_error = pend;
 	}
-	const typeof(fallback_prog[0]) *fp = fallback_program();
+	typeof(&fallback_prog[0]) fp = fallback_program();
 	if (fp == NULL) {
 		return false;
 	}
@@ -1136,6 +1228,19 @@ fallback_begin(void)
 		vm[12] = -1.0f - 2.0f * (GLfloat)vp[0] / (GLfloat)vp[2];
 		vm[13] = -1.0f - 2.0f * (GLfloat)vp[1] / (GLfloat)vp[3];
 		vm[15] = 1.0f;
+	}
+	if (effect && effect_bind(fp, fo, want_id, m ? m : vm)) {
+		GLenum e = glGetError();
+		static bool said;
+		if (e != GL_NO_ERROR && !said) {
+			said = true;
+			sweetdrm_say("7.7 effect id %u: GL ERROR 0x%x", want_id, e);
+		}
+		return true;
+	}
+	if (effect && fallback_on() == 2 &&
+	    (want_id != FX_VIBRANT || (int64_t)vp[2] * vp[3] > FALLBACK_MAX_PIXELS)) {
+		return false;                   /* no plain copy in place of a pass that size or kind */
 	}
 	bool textured = want_target == GL_TEXTURE_2D, rect = want_id >= 26u && want_id <= 45u;
 	glUseProgram(fp->prog);
@@ -1174,7 +1279,7 @@ static void s_DrawArrays(CTX, GLenum m, GLint f, GLsizei n)
 	texcheck_draw(ctx);
 	drawstate(m, f, n, 0, NULL);
 	fb_before_draw();
-	bool fall = fallback_begin();
+	bool fall = fallback_begin(ctx);
 	void *probe = sweeteagl_probe_begin(m, f, n, 0, NULL);
 	glDrawArrays(m, f, n);
 	sweeteagl_probe_end(probe);
@@ -1189,7 +1294,7 @@ static void s_DrawElements(CTX, GLenum m, GLsizei n, GLenum t, const void *i)
 	texcheck_draw(ctx);
 	drawstate(m, 0, n, t, i);
 	fb_before_draw();
-	bool fall = fallback_begin();
+	bool fall = fallback_begin(ctx);
 	void *probe = sweeteagl_probe_begin(m, 0, n, t, i);
 	glDrawElements(m, n, t, i);
 	sweeteagl_probe_end(probe);
@@ -1417,20 +1522,22 @@ static unsigned use0_sites, use0_calls;
  */
 #define CREATE_SHADER_USE0      0x22f134ul
 #define SHADER_KEYS             32u
-uint64_t sweeteagl_use_x21;
+uint64_t sweeteagl_use_regs[2];         /* the caller's x21 and x25 */
+static const void *effect_qc;           /* QuartzCore's base, set by shader_note at that site */
 
 static void
 shader_note(const void *ra)
 {
 	static unsigned keys;
 	static uint32_t seen[SHADER_KEYS];
-	const unsigned char *sh = (const unsigned char *)sweeteagl_use_x21;
+	const unsigned char *sh = (const unsigned char *)sweeteagl_use_regs[0];
 	Dl_info di;
 	if (ra == NULL || sh == NULL || !dladdr(ra, &di) || di.dli_fname == NULL ||
 	    strstr(di.dli_fname, "/QuartzCore") == NULL ||
 	    (uintptr_t)ra - (uintptr_t)di.dli_fbase != CREATE_SHADER_USE0) {
 		return;
 	}
+	effect_qc = di.dli_fbase;
 	uint16_t target;
 	memcpy(&target, sh + 8, sizeof(target));
 	/* G9a: the fallback draws by the last key; the builder skips this site while no program is bound, so it may be stale */
@@ -1483,13 +1590,14 @@ use0_note(void **fp)            /* s_UseProgram's frame record: { caller's recor
 
 static void s_UseProgram(CTX, GLuint p) __asm__("_sweeteagl_s_UseProgram") __attribute__((used));
 
-/* G8i: slot 600's entry: stash the caller's x21 (callee-saved, so still CA's here), then run s_UseProgram */
+/* G8i: slot 600's entry: stash the caller's x21 and x25 (callee-saved, so still CA's here), then run s_UseProgram */
 __attribute__((naked)) static void
 s_UseProgram_entry(void)
 {
 	__asm__ volatile(
-	    "adrp x16, _sweeteagl_use_x21@PAGE\n\t"
-	    "str x21, [x16, _sweeteagl_use_x21@PAGEOFF]\n\t"
+	    "adrp x16, _sweeteagl_use_regs@PAGE\n\t"
+	    "add x16, x16, _sweeteagl_use_regs@PAGEOFF\n\t"
+	    "stp x21, x25, [x16]\n\t"
 	    "b _sweeteagl_s_UseProgram");
 }
 
@@ -1498,7 +1606,14 @@ static void s_UseProgram(CTX, GLuint p)
 	SWEETEAGL_ENTER(ctx);
 	count(&sweeteagl_diag.programs, ctx);
 	if (p == 0) {
+		effect_qc = NULL;
 		use0_note(__builtin_frame_address(0));
+		if (effect_qc != NULL) {        /* from CA's shader builder, which has its context object in x25 */
+			const char *r = fx_adopt((void *)sweeteagl_use_regs[1], ctx, effect_qc);
+			if (r != NULL) {
+				sweetdrm_say("7.7 effects: context %p: %s", ctx, r);
+			}
+		}
 	}
 	cur_prog = p;
 	use_ctx = ctx;

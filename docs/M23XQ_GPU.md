@@ -514,3 +514,30 @@ plain copy. CPUs 6-7 count 2208 MHz with L3 at 1459 MHz; 98 % of 20000 submits r
 most 250 presents in 5 s (50 a second, 44 before). No GPU stall. Still not drawn: full-screen
 passes with ids 20, 45, 61 and 66 and one 765x415 pass with id 20. Preferences crashed once
 (signal 5), cause not known.
+
+## Missing effects: vibrancy, colour matrix, home bar
+
+Not built or run on the phone yet. With the library of image 7h the log names
+these passes CA's GL renderer has no shader for:
+
+| id | what it is | now |
+|---|---|---|
+| 45 | vibrancy: what is under the element, through a 4x5 colour matrix, with the element's alpha as mask | drawn; so far small ones were a plain copy and full-screen ones were missing |
+| 20 | colour matrix on a premultiplied source | drawn |
+| 53 | home bar: source brightness through a colour map, then an overlay on itself | drawn |
+| 61 | last brightness correction of the screen | left out on purpose |
+| 66 | noise against banding | left out on purpose |
+
+`tools/sweetgl/eagl/sweeteagl_effects.h` has the shaders and gets their values:
+CA hands them to `GLContext::function_uniform`, which drops them when there is
+no program, so that one object gets a vtable copy whose entry also keeps them.
+The object also tells which function a draw is for; the last shader key could
+be an earlier one, so ids in older logs are not certain. It is adopted only if
+its fields and that entry match the iOS 16.7.16 QuartzCore, otherwise the plain
+copy stays. `SWEETEAGL_EFFECTS=0` turns all of it off.
+
+Checked on the computer: `test/effects_test.c` (keeping the values, a destroyed
+and reused object) and `test/effects_test.py`, which runs the three shaders on
+llvmpipe and compares each pixel with the same arithmetic. The offsets come
+from reading the disassembly and are first tried on the phone. In the log look
+for `7.7 effects:` and `7.7 effect id`.
