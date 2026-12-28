@@ -32,7 +32,8 @@ int
 main(int argc, char **argv)
 {
 	if (argc > 1) {
-		fputs(argv[1][0] == 'm' ? fx_fs_matrix : argv[1][0] == 'v' ? fx_fs_vibrant : fx_fs_homebar, stdout);
+		fputs(argv[1][0] == 'm' ? fx_fs_matrix : argv[1][0] == 'v' ? fx_fs_vibrant :
+		    argv[1][0] == 'c' ? fx_fs_capture : fx_fs_homebar, stdout);
 		return 0;
 	}
 	fx_uniform_fn f = ca_uniform;
@@ -72,6 +73,9 @@ main(int argc, char **argv)
 	state[FX_STATE_ID] = 61;
 	call(0, 2, 1, v);
 	assert(fx_ready(o, 53) && calls == 7);
+	state[FX_STATE_ID] = 28;
+	call(0, 2, 4, v);
+	assert(fx_ready(o, 28) && o->u[0][7] == 7.0f);
 
 	/* destroyed: not ours any more; a new object at that address is taken again */
 	memcpy(obj, &vt, 8);

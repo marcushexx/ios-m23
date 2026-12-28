@@ -6,6 +6,8 @@
  *       matrix, where the element covers it
  *   20  colour matrix on a premultiplied source
  *   53  the home bar: the source's brightness through a colour map
+ *   28  what is behind an element, copied at less than a quarter of its size:
+ *       the mean of 16 points
  *
  * Their parameters never reach GL: CA's function_uniform drops them when it
  * has no program. So once the shader builder shows us CA's context object
@@ -28,6 +30,7 @@
 #define FX_MATRIX               20u
 #define FX_VIBRANT              45u
 #define FX_HOMEBAR              53u
+#define FX_CAPTURE              28u
 
 #define FX_QC_FUNCTION_UNIFORM  0x22e1acul      /* CA::OGL::GLContext::function_uniform */
 #define FX_VT_UNIFORM           (0x388u / 8u)
@@ -89,6 +92,8 @@ fx_shape_ok(unsigned id, unsigned idx, size_t comps, size_t count)
 		return idx == 0 && comps == 4 && count == 5;
 	case FX_HOMEBAR:
 		return count == 1 && ((idx == 0 && comps == 4) || ((idx == 1 || idx == 2) && comps == 1));
+	case FX_CAPTURE:
+		return idx == 0 && comps == 2 && count == 4;
 	default:
 		return false;
 	}
@@ -192,7 +197,8 @@ static const char fx_fs_matrix[] =
     "  o.a = clamp(o.a, 0.0, 1.0);\n"
     "}\n";
 
-/* over: blending is off, so put the result over the target here */
+/* limited to full brightness before the mask, as CA's software renderer does: soft edges stay soft.
+ * over: blending is off, so put the result over the target here */
 static const char fx_fs_vibrant[] =
     "#version 300 es\n"
     "#extension GL_EXT_shader_framebuffer_fetch : require\n"
@@ -204,7 +210,7 @@ static const char fx_fs_vibrant[] =
     "  vec3 c = d.rgb / max(d.a, 0.0001);\n"
     "  vec4 r = m[0] * c.r + m[1] * c.g + m[2] * c.b + m[3] * d.a + m[4];\n"
     "  r.a = clamp(r.a, 0.0, 1.0);\n"
-    "  r = vec4(r.rgb * r.a, r.a) * src().a;\n"
+    "  r = vec4(clamp(r.rgb * r.a, 0.0, 1.0), r.a) * src().a;\n"
     "  o = over != 0 ? r + d * (1.0 - r.a) : r;\n"
     "}\n";
 
@@ -224,6 +230,22 @@ static const char fx_fs_homebar[] =
     "  vec3 light = 2.0 * (t.rgb * b.a + b.rgb * (t.a - t.rgb)) - t.a * b.a;\n"
     "  o.rgb = b.rgb * (1.0 - t.a) + t.rgb * (1.0 - b.a) + mix(dark, light, step(vec3(0.5 * b.a), b.rgb));\n"
     "  o.a = b.a + t.a - t.a * b.a;\n"
+    "}\n";
+
+/* m[0], m[1]: four offsets in texture coordinates, each used with all four signs */
+static const char fx_fs_capture[] =
+    "#version 300 es\n"
+    FX_FS_HEAD
+    "out vec4 o;\n"
+    "void main() {\n"
+    "  vec2 c = rect != 0 ? vtc / vec2(textureSize(tex, 0)) : vtc * texmat.xy + texmat.zw;\n"
+    "  o = vec4(0.0);\n"
+    "  for (int i = 0; i < 4; i++) {\n"
+    "    vec2 d = i == 0 ? m[0].xy : i == 1 ? m[0].zw : i == 2 ? m[1].xy : m[1].zw;\n"
+    "    vec2 e = vec2(d.x, -d.y);\n"
+    "    o += texture(tex, c + d) + texture(tex, c - d) + texture(tex, c + e) + texture(tex, c - e);\n"
+    "  }\n"
+    "  o /= 16.0;\n"
     "}\n";
 
 #endif /* SWEETEAGL_EFFECTS_H */

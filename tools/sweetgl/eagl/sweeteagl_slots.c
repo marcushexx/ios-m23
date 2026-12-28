@@ -981,7 +981,7 @@ static struct {
 	struct sweetgl_context *gl;
 	GLuint prog;
 	GLint mvp, tex, textured, rect, usecol;
-	GLuint fx[3];                   /* FX_MATRIX, FX_VIBRANT, FX_HOMEBAR; 0 until first used */
+	GLuint fx[4];                   /* FX_MATRIX, FX_VIBRANT, FX_HOMEBAR, FX_CAPTURE; 0 until first used */
 	unsigned fx_tried;
 } fallback_prog[FALLBACK_CTXS];
 
@@ -1099,11 +1099,11 @@ fallback_program(void)
 	return &fallback_prog[i];
 }
 
-/* effect k's program (0 matrix, 1 vibrancy, 2 home bar), made on first use; 0 if it does not build */
+/* effect k's program (0 matrix, 1 vibrancy, 2 home bar, 3 capture), made on first use; 0 if it does not build */
 static GLuint
 effect_program(typeof(&fallback_prog[0]) fp, unsigned k)
 {
-	static const char *const src[] = { fx_fs_matrix, fx_fs_vibrant, fx_fs_homebar };
+	static const char *const src[] = { fx_fs_matrix, fx_fs_vibrant, fx_fs_homebar, fx_fs_capture };
 	if (fp->fx[k] != 0 || (fp->fx_tried & 1u << k) != 0) {
 		return fp->fx[k];
 	}
@@ -1129,7 +1129,7 @@ effect_program(typeof(&fallback_prog[0]) fp, unsigned k)
 static bool
 effect_bind(typeof(&fallback_prog[0]) fp, const struct fx_obj *o, unsigned id, const GLfloat *mvp)
 {
-	unsigned k = id == FX_MATRIX ? 0 : id == FX_VIBRANT ? 1 : 2;
+	unsigned k = id == FX_MATRIX ? 0 : id == FX_VIBRANT ? 1 : id == FX_HOMEBAR ? 2 : 3;
 	GLint tex1 = 0, act = GL_TEXTURE0;
 	if (id == FX_HOMEBAR) {                 /* its colour map has to be there */
 		glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
@@ -1165,7 +1165,7 @@ effect_bind(typeof(&fallback_prog[0]) fp, const struct fx_obj *o, unsigned id, c
 		glUniform1i(glGetUniformLocation(p, "over"), !blend);
 		_mesa_FramebufferFetchBarrierEXT();     /* it reads what is under it */
 	}
-	static unsigned drawn[3];
+	static unsigned drawn[4];
 	if (++drawn[k] <= 4u || (drawn[k] & (drawn[k] - 1u)) == 0) {
 		const GLfloat *u = o->u[0];
 		sweetdrm_say("7.7 effect id %u, draw %u: blend %d, texmat %g %g %g %g, values %.3g %.3g %.3g %.3g / "
@@ -1239,7 +1239,7 @@ fallback_begin(const void *ctx)
 		return true;
 	}
 	if (effect && fallback_on() == 2 &&
-	    (want_id != FX_VIBRANT || (int64_t)vp[2] * vp[3] > FALLBACK_MAX_PIXELS)) {
+	    (want_id < 26u || want_id > 45u || (int64_t)vp[2] * vp[3] > FALLBACK_MAX_PIXELS)) {
 		return false;                   /* no plain copy in place of a pass that size or kind */
 	}
 	bool textured = want_target == GL_TEXTURE_2D, rect = want_id >= 26u && want_id <= 45u;

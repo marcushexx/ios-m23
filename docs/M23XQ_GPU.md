@@ -517,7 +517,7 @@ passes with ids 20, 45, 61 and 66 and one 765x415 pass with id 20. Preferences c
 
 ## Missing effects: vibrancy, colour matrix, home bar
 
-Not built or run on the phone yet. With the library of image 7h the log names
+With the library of image 7h the log names
 these passes CA's GL renderer has no shader for:
 
 | id | what it is | now |
@@ -542,6 +542,17 @@ llvmpipe and compares each pixel with the same arithmetic. The offsets come
 from reading the disassembly and are first tried on the phone. In the log look
 for `7.7 effects:` and `7.7 effect id`.
 
+**Phone, this library and `m23-gpu7i-boot.img`:** the user reports it runs very well, but the
+lock screen clock is slightly wrong again. All three programs link and draw without GL errors.
+At most 234 presents in 5 s; no white screen.
+
+Two differences from iOS found since. Id 28 (`capture_backdrop`, `downsample_8` in iOS) copies
+what is behind an element at less than a quarter of its size as the mean of 16 points; it was a
+plain copy, one point each, so vibrancy had a grainy background to work on. It is now drawn that
+way. Vibrancy also limits its colour to full brightness before the mask, as iOS's software
+renderer does (its Metal shader does not). Whether these are what the user saw is not known.
+Shader tests pass; library not built yet.
+
 ## Backlight
 
 With the display off the LCD kept glowing: `SweetFramebuffer.cpp` only blacked out the panel
@@ -552,4 +563,8 @@ over 12 vsyncs and switches it off and on. It writes only registers 0x05 and 0x0
 panel's bias voltages, and nothing at all unless the chip answers and is lit as the bootloader
 leaves it. The old fade rewrote the panel memory on each vsync, a likely cause of the stutter
 when locking; not measured. The panel itself stays powered. Test:
-`shim/m23xq/test/backlight_test.c`. Kernel not built, not run on the phone yet.
+`shim/m23xq/test/backlight_test.c`. 
+
+**Phone, `m23-gpu7i-boot.img`:** the chip answers as expected (config 0x6b, brightness 0xc2,
+enable 0x13). Each time the display went off and on the light was switched with it and read back
+as 0x13. The user reports no problem with it.

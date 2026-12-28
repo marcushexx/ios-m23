@@ -91,7 +91,7 @@ def vibrant(s, d, m, cm):
     a = max(d[3], 1e-4)
     r = mat(m, [d[0] / a, d[1] / a, d[2] / a, d[3]])
     r[3] = sat(r[3])
-    return [r[i] * r[3] * s[3] for i in range(3)] + [r[3] * s[3]]
+    return [sat(r[i] * r[3]) * s[3] for i in range(3)] + [r[3] * s[3]]
 
 
 def homebar(s, d, m, cm):
@@ -109,7 +109,7 @@ def homebar(s, d, m, cm):
 
 rng = random.Random(23)
 worst = skipped = 0
-for which, ref, rect in (('m', matrix, 0), ('v', vibrant, 1), ('h', homebar, 1)):
+for which, ref, rect in (('m', matrix, 0), ('v', vibrant, 1), ('h', homebar, 1), ('c', None, 1)):
     p = program(which)
     use(p)
     for case in range(24):
@@ -125,6 +125,9 @@ for which, ref, rect in (('m', matrix, 0), ('v', vibrant, 1), ('h', homebar, 1))
         vp(0, 0, W, H)
         if which == 'h':
             m = [rng.uniform(-.5, .5) for _ in range(4)] + [rng.random(), rng.random()] + [0] * 14
+        elif which == 'c':      # whole texels, the test's textures are not interpolated
+            off = [(rng.randrange(4), rng.randrange(4)) for _ in range(4)]
+            m = [z for x, y in off for z in (x / W, y / H)] + [0] * 12
         else:
             m = [rng.uniform(-.6, 1.2) for _ in range(16)] + [rng.uniform(-.2, .3) for _ in range(4)]
         um(loc(p, b'mvp'), 1, 0, (F * 16)(2 / W, 0, 0, 0, 0, 2 / H, 0, 0, 0, 0, 1, 0, -1, -1, 0, 1))
@@ -147,7 +150,12 @@ for which, ref, rect in (('m', matrix, 0), ('v', vibrant, 1), ('h', homebar, 1))
                 if abs(l - round(l)) < 1 / 64:
                     skipped += 1
                     continue
-            r = ref(S, D, m, [x / 255 for x in cm])
+            if which == 'c':
+                px = [(min(max(i % W + a * x, 0), W - 1), min(max(i // W + b * y, 0), H - 1))
+                      for x, y in off for a in (1, -1) for b in (1, -1)]
+                r = [sum(s[4 * (y * W + x) + k] for x, y in px) / 16 / 255 for k in range(4)]
+            else:
+                r = ref(S, D, m, [x / 255 for x in cm])
             if blend:
                 r = [sat(x) + y * (1 - sat(r[3])) for x, y in zip(r, D)]
             elif which == 'v':
@@ -156,5 +164,5 @@ for which, ref, rect in (('m', matrix, 0), ('v', vibrant, 1), ('h', homebar, 1))
                 e = abs(sat(r[k]) * 255 - out[4 * i + k])
                 worst = max(worst, e)
                 assert e <= 1.6, (which, case, i, k, r, out[4 * i + k])
-    print({'m': 'matrix', 'v': 'vibrancy', 'h': 'home bar'}[which], 'ok')
+    print({'m': 'matrix', 'v': 'vibrancy', 'h': 'home bar', 'c': 'capture'}[which], 'ok')
 print('largest difference %.2f of 255, %d edge pixels skipped' % (worst, skipped))
