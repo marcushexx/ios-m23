@@ -20,6 +20,8 @@ FILES = {
     'redwood/bin/metaltest': 0o755,
     'redwood/share/metaltest/default.metallib': 0o644,
 }
+# RedwoodMetal's shader library; the Arcturus build (arcturus/) has it inside the plug-in
+DYLIB = 'redwood/lib/libredwoodair.dylib'
 KEY = '/System/Library/LaunchDaemons/com.sweet.metaltest.plist'
 JOB = {
     'Label': 'com.sweet.metaltest',
@@ -57,13 +59,18 @@ def main():
         return
     with open(os.path.join(out, 'SHA256SUMS')) as f:
         sums = {n.strip().lstrip('*').removeprefix('./'): h for h, n in (l.split(None, 1) for l in f if l.strip())}
-    if set(sums) != set(FILES):
+    if set(sums) | {DYLIB} != set(FILES):
         sys.exit(f'unexpected file list: {sorted(set(sums) ^ set(FILES))}')
     for n, h in sums.items():
         with open(os.path.join(out, n), 'rb') as f:
             if hashlib.sha256(f.read()).hexdigest() != h:
                 sys.exit(f'checksum: {n}')
+    if DYLIB not in sums and os.path.exists(os.path.join(root, DYLIB)):
+        os.remove(os.path.join(root, DYLIB))
+        print('removed', '/' + DYLIB)
     for n, mode in FILES.items():
+        if n not in sums:
+            continue
         d = root
         for part in os.path.dirname(n).split('/'):
             d = os.path.join(d, part)

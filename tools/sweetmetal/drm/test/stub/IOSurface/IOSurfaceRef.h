@@ -12,4 +12,6 @@ size_t IOSurfaceGetWidth(IOSurfaceRef s);
 size_t IOSurfaceGetHeight(IOSurfaceRef s);
 uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef s);
 size_t IOSurfaceGetPlaneCount(IOSurfaceRef s);
+void *IOSurfaceGetBaseAddressOfPlane(IOSurfaceRef s, size_t plane);
+size_t IOSurfaceGetBytesPerRowOfPlane(IOSurfaceRef s, size_t plane);
 void CFRelease(const void *s);
