@@ -19,7 +19,8 @@ Kernel side: patch 0112. Boot-args `sweetmetal=1 sweetmetal_procs=<names>`.
 ## Arcturus
 
 `arcturus/` builds another Metal driver, HakiOS's Arcturus, with IOS-veux's tables for the Adreno 619
-(`a619.patch`, unchanged). IOS-veux reports it running on that GPU with iOS 16.7.16; on the M23 it has not run yet.
+(`a619.patch`, unchanged). IOS-veux reports it running on that GPU with iOS 16.7.16; on the M23 it
+passes 27 of 28 `metaltest` cases (docs/M23XQ_GPU.md).
 Only `sweet_transport.cpp` is ours: it answers Arcturus's kernel requests with `sweetdrm`, so the kernel stays as it
 is. `arcturus/test/` runs it on a host under Arcturus's own `Gpu` class.
 

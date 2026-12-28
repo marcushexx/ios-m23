@@ -640,3 +640,15 @@ when locking; not measured. The panel itself stays powered. Test:
 **Phone, `m23-gpu7i-boot.img`:** the chip answers as expected (config 0x6b, brightness 0xc2,
 enable 0x13). Each time the display went off and on the light was switched with it and read back
 as 0x13. The user reports no problem with it.
+
+## Arcturus on the phone
+
+**Phone, 2026-12-28, Arcturus (run 52311918965) and `m23-gpu8a-boot.img`:** iOS starts; backboardd,
+SpringBoard and the apps are refused a device without crashing. `metaltest`: 27 passed, 1 failed, 5 skipped
+(they ask for ios-sweet-gpu's own boot-arg), no GPU stall apart from the deliberate self-test. The failure is
+test 20: Arcturus takes a scissor rectangle of width 0 as the whole target instead of drawing nothing.
+
+The user reports Photos now opens (patch 0111, the sandbox tokens; it had no Metal device in this run). Missing:
+the bottom bar icons in Photos and Phone and the iCloud sign-in icon in Settings. Cause unknown. Phone makes two
+LA08 surfaces, Photos none, so that format does not explain both. Next: `m23-gpu8b-boot.img`, the same kernel
+with `sweetmetal_procs=Preferences,MobileSlideShow,MobilePhone`.
