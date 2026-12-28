@@ -494,3 +494,16 @@ of submits made on them). Other threads may still use them. Starting them on the
 untested; the Pixel port does it on its A76 cores. The A77's erratum 1508412 (deadlock) also
 needs a firmware half, which is not checked here; the core revision is not known either.
 Tests: `shim/m23xq/test/cpufreq_test.c`, `bigcore_test.c`. Kernel not built yet.
+
+**Phone, `m23-gpu7g-boot.img` (0109, cpus=8 sweetbig=1767):** all 8 cores run, CPUs 6-7 count
+1766 MHz, 7852 of the first 8000 submits were made on them. No white screen, no stall. At most
+218 presents in 5 s (about 44 a second) against 83 before. The user reports smoother scrolling
+with slight hitches left, and **no clock on the lock screen** (not known whether earlier GPU
+images showed it).
+
+CoreAnimation's GL renderer has no program for some passes, so they draw nothing: offscreen
+passes such as one of 763x413 read back fully transparent with program 0. That may be the
+clock; it is not proven. The library now draws small filter passes (shader ids 26-45, at most
+half the panel) as plain copies, without the filter's effect, and logs the others it skips. Its
+diagnostics (framebuffer read-back, glGetError after every call and three more) are off by
+default: 89 read-backs ran in this boot, each waiting for the GPU. Library not built yet.

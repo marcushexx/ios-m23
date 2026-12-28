@@ -660,9 +660,9 @@ stripe_enabled(void)
 {
 	if (stripe_on < 0) {
 		const char *v = getenv("SWEETEAGL_STRIPE");
-		stripe_on = !(v && v[0] == '0');
+		stripe_on = v && v[0] == '1';   /* M23: off unless =1 */
 		sweetdrm_say("7.7 stripe: compare small surfaces as CPU and GPU read them: %s",
-		    stripe_on ? "on" : "off (SWEETEAGL_STRIPE=0)");
+		    stripe_on ? "on" : "off (SWEETEAGL_STRIPE=1 turns it on)");
 	}
 	return stripe_on;
 }

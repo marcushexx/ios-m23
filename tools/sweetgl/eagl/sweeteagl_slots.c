@@ -103,9 +103,9 @@ sweeteagl_blame_error(const char *fn)
 	} seen[BLAME_NAMES];
 	static unsigned logged;
 	if (on < 0) {
-		const char *v = getenv("SWEETEAGL_ERRBLAME");
-		on = !(v && v[0] == '0');
-		sweetdrm_say("7.7 eagl: GL errors named by the call that raised them: %s", on ? "on" : "off (SWEETEAGL_ERRBLAME=0)");
+		const char *v = getenv("SWEETEAGL_ERRBLAME"); /* M23: off unless =1 */
+		on = v && v[0] == '1';
+		sweetdrm_say("7.7 eagl: GL errors named by the call that raised them: %s", on ? "on" : "off (SWEETEAGL_ERRBLAME=1 turns it on)");
 	}
 	if (!on || strcmp(fn, "s_GetError") == 0) {
 		return;
@@ -260,10 +260,10 @@ offscreen_done(GLenum target, GLuint next)
 	unsigned draws = os_draws;
 	os_draws = 0;
 	if (on < 0) {
-		const char *v = getenv("SWEETEAGL_OFFSCREEN");
-		on = !(v && v[0] == '0');
+		const char *v = getenv("SWEETEAGL_OFFSCREEN"); /* M23: off unless =1 */
+		on = v && v[0] == '1';
 		sweetdrm_say("7.7 offscreen: read back framebuffers CA drew into, every %llu s per texture and size: %s",
-		    OFFSCREEN_EVERY_NS / 1000000000ull, on ? "on" : "off (SWEETEAGL_OFFSCREEN=0)");
+		    OFFSCREEN_EVERY_NS / 1000000000ull, on ? "on" : "off (SWEETEAGL_OFFSCREEN=1 turns it on)");
 	}
 	if (!on || cur == 0 || draws == 0 || logged >= OFFSCREEN_LOG_MAX) {
 		return;
@@ -521,10 +521,10 @@ texcheck_draw(void *ctx)
 {
 	tc_said = false;
 	if (texcheck_on < 0) {
-		const char *v = getenv("SWEETEAGL_TEXCHECK");
-		texcheck_on = !(v && v[0] == '0');
+		const char *v = getenv("SWEETEAGL_TEXCHECK"); /* M23: off unless =1 */
+		texcheck_on = v && v[0] == '1';
 		sweetdrm_say("7.7 texcheck: sampled texture state before draws: %s", texcheck_on ? "on" :
-		    "off (SWEETEAGL_TEXCHECK=0)");
+		    "off (SWEETEAGL_TEXCHECK=1 turns it on)");
 	}
 	if (!texcheck_on) {
 		fb_prog = cur_prog;
@@ -642,10 +642,10 @@ drawstate(GLenum mode, GLint first, GLsizei count, GLenum itype, const void *ind
 	static int on = -1;
 	static unsigned logged;
 	if (on < 0) {
-		const char *v = getenv("SWEETEAGL_DRAWSTATE");
-		on = !(v && v[0] == '0');
+		const char *v = getenv("SWEETEAGL_DRAWSTATE"); /* M23: off unless =1 */
+		on = v && v[0] == '1';
 		sweetdrm_say("7.7 drawstate: write state and vertex ranges of the draws texcheck logs: %s",
-		    on ? "on" : "off (SWEETEAGL_DRAWSTATE=0)");
+		    on ? "on" : "off (SWEETEAGL_DRAWSTATE=1 turns it on)");
 	}
 	if (!on || !tc_said || logged >= DRAWSTATE_LOG_MAX || count <= 0) {
 		return;
@@ -953,7 +953,12 @@ fb_before_draw(void)
  * ortho with a per-target offset), or one made from the viewport.
  * G9b: off unless SWEETEAGL_FALLBACK=1, since nearly all those draws are
  * full-screen with blend off and covered the screen white.
+ * M23: by default (=2) only for filter shaders (ids 26-45) that sample a 2D
+ * texture into a target of at most half the panel. The filter's effect is
+ * missing, but its content is no longer: on the phone such passes, among them
+ * a 763x413 one, left their layer transparent. =1 all, =0 none.
  */
+#define FALLBACK_MAX_PIXELS     (1125 * 2436 / 2)
 #define FALLBACK_FBS            32u
 #define FALLBACK_CTXS           4u
 #define FALLBACK_LOG_MAX        80u
@@ -1002,9 +1007,9 @@ fallback_on(void)
 	static int on = -1;
 	if (on < 0) {
 		const char *v = getenv("SWEETEAGL_FALLBACK");
-		on = v && v[0] == '1';  /* G9b: off by default, its draws covered the screen */
+		on = v && v[0] >= '0' && v[0] <= '2' ? v[0] - '0' : 2;
 		sweetdrm_say("7.7 fallback: draws CA's GL renderer has no shader for use ours: %s",
-		    on ? "on (SWEETEAGL_FALLBACK=1)" : "off");
+		    on == 1 ? "all (SWEETEAGL_FALLBACK=1)" : on ? "small filter passes" : "off");
 	}
 	return on;
 }
@@ -1093,6 +1098,19 @@ fallback_begin(void)
 {
 	if (fb_prog != 0 || !want_valid || !fallback_on()) {
 		return false;
+	}
+	if (fallback_on() == 2) {
+		GLint v[4] = { 0 };
+		glGetIntegerv(GL_VIEWPORT, v);
+		if (want_target != GL_TEXTURE_2D || want_id < 26u || want_id > 45u ||
+		    (int64_t)v[2] * v[3] > FALLBACK_MAX_PIXELS) {
+			static unsigned skipped;
+			if (++skipped <= FALLBACK_LOG_MAX) {
+				sweetdrm_say("7.7 fallback: not drawn: viewport %dx%d shader id %u target 0x%x", v[2], v[3],
+				    want_id, want_target);
+			}
+			return false;
+		}
 	}
 	/* the queries and our calls below must not raise errors CA sees: hold a pending one */
 	GLenum pend = glGetError();
