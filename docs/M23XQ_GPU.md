@@ -487,3 +487,10 @@ GPU is near zero. The GPU is not the limit, one small core is. Options: the top 
 (1804.8 MHz, +19 % clock); CPUs 6-7, which Linux rates 1024 against 452 per core, with
 backboardd kept on them (the Pixel port runs all 8 but treats them as equal); fewer or
 cheaper submits.
+
+`0109-m23xq-big-cores.patch`: with `cpus=8 sweetbig=1767` CPUs 6-7 are started, asked for
+1766.4 MHz, and preferred for threads that submit GPU work (log: `SWEET BIG`, with the share
+of submits made on them). Other threads may still use them. Starting them on the M23 is
+untested; the Pixel port does it on its A76 cores. The A77's erratum 1508412 (deadlock) also
+needs a firmware half, which is not checked here; the core revision is not known either.
+Tests: `shim/m23xq/test/cpufreq_test.c`, `bigcore_test.c`. Kernel not built yet.

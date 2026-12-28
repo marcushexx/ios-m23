@@ -1,0 +1,321 @@
+Subject: [PATCH] m23xq: use CPUs 6-7 for the threads that submit GPU work
+
+sweetbig=N (MHz, with cpus=8) raises the clock of the two Cortex-A77 cores and
+makes the scheduler try them first for GPU submitters. A preference, not a
+binding: real-time threads must not be bound. Adds DMB SY around PAR_EL1
+reads, the kernel half of the workaround for Cortex-A77 erratum 1508412.
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index dadb771..a5e587d 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -7,6 +7,9 @@
+  *                   the L3 clock the vendor pairs with it. Never lowers a
+  *                   clock. Absent or 0: report only, write nothing.
+  *
++ *   sweetbig=N      the same for CPUs 6-7 (needs cpus=8); also makes the
++ *                   scheduler prefer them for GPU submitters (0109)
++ *
+  * From the Pixel 4a port's patches 0086/0088 (dipa-studio/ios-sweet, MIT),
+  * checked against Samsung's qcom-cpufreq-hw.c, devfreq_qcom_fw.c and the
+  * M23 device tree: L3 0x18321000, CPUs 0-5 0x18323000, CPUs 6-7 0x18325800.
+@@ -58,6 +61,12 @@ static const unsigned osm_l3_map[][2] = {
+ 	{ 1516800, 940800 }, { 1612800, 1209600 }, { 1804800, 1459200 },
+ };
+ 
++/* Same for the big cores: cpu6-cpu-l3-latmon */
++static const unsigned osm_l3_map_big[][2] = {
++	{ 1036800, 556800 }, { 1248000, 806400 }, { 1555200, 940800 },
++	{ 1766400, 1209600 }, { 1900800, 1401600 }, { 2246000, 1459200 },
++};
++
+ static int osm_sleep_chan;
+ 
+ static uint32_t
+@@ -106,15 +115,14 @@ osm_pick(const struct osm_domain *d, unsigned khz)
+ }
+ 
+ static unsigned
+-osm_l3_for(unsigned cpu_khz)
++osm_l3_for(const unsigned map[][2], unsigned n, unsigned cpu_khz)
+ {
+-	unsigned n = sizeof(osm_l3_map) / sizeof(osm_l3_map[0]);
+ 	for (unsigned i = 0; i < n; ++i) {
+-		if (cpu_khz <= osm_l3_map[i][0]) {
+-			return osm_l3_map[i][1];
++		if (cpu_khz <= map[i][0]) {
++			return map[i][1];
+ 		}
+ 	}
+-	return osm_l3_map[n - 1][1];
++	return map[n - 1][1];
+ }
+ 
+ static void
+@@ -149,23 +157,40 @@ osm_sleep_ms(unsigned ms)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+-/* Requested and counted clock of the small cores: a lower count means throttling (or an idle core 0) */
++/* Raise one CPU domain and the L3 to go with it */
++static void
++osm_raise(struct osm_domain *d, unsigned mhz, const unsigned map[][2], unsigned n)
++{
++	if (mhz == 0 || mhz > 10000u) {
++		return;
++	}
++	int row = osm_pick(d, mhz * 1000u);
++	osm_request(d, mhz * 1000u);
++	if (row >= 0) {
++		osm_request(&osm[OSM_L3], osm_l3_for(map, n, d->khz[row]));
++	}
++}
++
++/* Requested and counted clocks: a lower count means throttling (or an idle core) */
+ static void
+ osm_monitor(void *arg, wait_result_t result)
+ {
+ 	(void)arg;
+ 	(void)result;
+-	const struct osm_domain *d = &osm[OSM_SMALL];
++	const struct osm_domain *d = &osm[OSM_SMALL], *b = &osm[OSM_BIG];
+ 	for (;;) {
+-		uint32_t c0 = osm_rd(d->base, OSM_CYCLES(0));
++		uint32_t c0 = osm_rd(d->base, OSM_CYCLES(0)), b0 = osm_rd(b->base, OSM_CYCLES(0));
+ 		uint64_t t0 = mach_absolute_time(), ns = 0;
+ 		osm_sleep_ms(200);
+-		uint32_t c1 = osm_rd(d->base, OSM_CYCLES(0));
++		uint32_t c1 = osm_rd(d->base, OSM_CYCLES(0)), b1 = osm_rd(b->base, OSM_CYCLES(0));
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		uint32_t bs = osm_rd(b->base, OSM_PERF_STATE(0));
+ 		uint32_t st = osm_rd(d->base, OSM_PERF_STATE(0)), l3 = osm_rd(osm[OSM_L3].base, OSM_PERF_STATE(0));
+-		printf("SWEET CPUFREQ: small asked %u MHz, core 0 counted %u MHz; l3 asked %u MHz\n",
++		printf("SWEET CPUFREQ: small asked %u MHz, counted %u; big asked %u, counted %u; l3 asked %u\n",
+ 		    st < d->levels ? d->khz[st] / 1000u : 0u,
+ 		    ns ? (unsigned)((uint64_t)(uint32_t)(c1 - c0) * 1000u / ns) : 0u,
++		    bs < b->levels ? b->khz[bs] / 1000u : 0u,
++		    ns ? (unsigned)((uint64_t)(uint32_t)(b1 - b0) * 1000u / ns) : 0u,
+ 		    l3 < osm[OSM_L3].levels ? osm[OSM_L3].khz[l3] / 1000u : 0u);
+ 		osm_sleep_ms(OSM_MONITOR_MS);
+ 	}
+@@ -174,8 +199,9 @@ osm_monitor(void *arg, wait_result_t result)
+ void
+ sweet_cpufreq_init(void)
+ {
+-	unsigned mhz = 0;
++	unsigned mhz = 0, big = 0;
+ 	(void)PE_parse_boot_argn("sweetcpumhz", &mhz, sizeof(mhz));
++	(void)PE_parse_boot_argn("sweetbig", &big, sizeof(big));
+ 	for (unsigned i = 0; i < OSM_DOMAINS; ++i) {
+ 		struct osm_domain *d = &osm[i];
+ 		d->base = ml_io_map(d->pa, 0x1000);
+@@ -193,14 +219,8 @@ sweet_cpufreq_init(void)
+ 		}
+ 		printf("\n");
+ 	}
+-	if (mhz != 0 && mhz <= 10000u) {
+-		unsigned khz = mhz * 1000u;
+-		int row = osm_pick(&osm[OSM_SMALL], khz);
+-		osm_request(&osm[OSM_SMALL], khz);
+-		if (row >= 0) {
+-			osm_request(&osm[OSM_L3], osm_l3_for(osm[OSM_SMALL].khz[row]));
+-		}
+-	}
++	osm_raise(&osm[OSM_SMALL], mhz, osm_l3_map, sizeof(osm_l3_map) / sizeof(osm_l3_map[0]));
++	osm_raise(&osm[OSM_BIG], big, osm_l3_map_big, sizeof(osm_l3_map_big) / sizeof(osm_l3_map_big[0]));
+ 	thread_t thread;
+ 	if (kernel_thread_start(osm_monitor, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 5018d52..3f701da 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -72,6 +72,7 @@ int sweet_gsvc_wait(uint32_t seq, uint32_t timeout_ms);
+ void sweet_gsvc_info(struct sweet_gsvc_info *info);
+ void sweet_gpu_uc_publish(void);
+ void flush_dcache64(addr64_t addr, unsigned count, int phys);
++void sweet_big_prefer_current(void);     /* 0109, osfmk/kern/sched_prim.c */
+ }
+ 
+ /* The user ABI; tools/sweetgpu/sweetgpu-test.c has the same layouts */
+@@ -520,6 +521,7 @@ SweetGPUUserClient::submit(IOExternalMethodArguments *args)
+ 		args->scalarOutputCount = 1;
+ 	}
+ 	IOLockUnlock(fLock);
++	sweet_big_prefer_current();
+ 	return ret;
+ }
+ 
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 2449334..4d02b78 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -373,6 +373,15 @@ L_set_locked_reg_panic_str:
+ 	.asciz	"attempt to set locked register: (%llx)\n"
+ #endif /* DEBUG || DEVELOPMENT */
+ 
++/* Cortex-A77 r0p0/r1p0 erratum 1508412: a PAR_EL1 read near a device or
++ * non-cacheable load can deadlock the core. Linux's workaround: DMB SY on
++ * both sides of the read (CPUs 6-7 of the SM7225 are A77s). */
++.macro SWEET_PAR_BARRIER
++#if defined(SWEET)
++	dmb		sy
++#endif
++.endmacro
++
+ /*
+  *	MMU kernel virtual to physical address translation
+  */
+@@ -384,7 +393,9 @@ LEXT(mmu_kvtop)
+ 	msr		DAIFSet, #(DAIFSC_IRQF | DAIFSC_FIQF)		// Disable IRQ
+ 	at		s1e1r, x0									// Translation Stage 1 EL1
+ 	isb		sy
++	SWEET_PAR_BARRIER
+ 	mrs		x1, PAR_EL1									// Read result
++	SWEET_PAR_BARRIER
+ 	msr		DAIF, x2									// Restore interrupt state
+ 	tbnz	x1, #0, L_mmu_kvtop_invalid					// Test Translation not valid
+ 	bfm		x1, x0, #0, #11								// Add page offset
+@@ -407,7 +418,9 @@ LEXT(mmu_uvtop)
+ 	msr		DAIFSet, #(DAIFSC_IRQF | DAIFSC_FIQF)		// Disable IRQ
+ 	at		s1e0r, x0									// Translation Stage 1 EL0
+ 	isb		sy
++	SWEET_PAR_BARRIER
+ 	mrs		x1, PAR_EL1									// Read result
++	SWEET_PAR_BARRIER
+ 	msr		DAIF, x2									// Restore interrupt state
+ 	tbnz	x1, #0, L_mmu_uvtop_invalid					// Test Translation not valid
+ 	bfm		x1, x0, #0, #11								// Add page offset
+@@ -427,7 +440,9 @@ LEXT(mmu_kvtop_wpreflight)
+ 	mrs		x2, DAIF									// Load current DAIF
+ 	msr		DAIFSet, #(DAIFSC_IRQF | DAIFSC_FIQF)		// Disable IRQ
+ 	at		s1e1w, x0									// Translation Stage 1 EL1
++	SWEET_PAR_BARRIER
+ 	mrs		x1, PAR_EL1									// Read result
++	SWEET_PAR_BARRIER
+ 	msr		DAIF, x2									// Restore interrupt state
+ 	tbnz	x1, #0, L_mmu_kvtop_wpreflight_invalid		// Test Translation not valid
+ 	bfm		x1, x0, #0, #11								// Add page offset
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8e29586..31c4aea 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5009,6 +5009,102 @@ choose_next_pset(
+ 	return nset;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SM7225: CPUs 6-7 (Cortex-A77) are over twice as fast as CPUs 0-5, but this
++ * kernel schedules all eight as equals. With sweetbig= set, the threads that
++ * submit GPU work (backboardd's renderer) try CPUs 6-7 first. A preference
++ * only: a real-time thread must not be bound to a processor (see
++ * thread_bind_internal), and this never waits for a busy big core.
++ */
++#define SWEET_BIG_FIRST         6
++#define SWEET_BIG_LAST          7
++#define SWEET_BIG_THREADS       4
++static uint64_t sweet_big_tid[SWEET_BIG_THREADS];
++static unsigned sweet_big_next;
++static int sweet_big_on = -1;
++static uint32_t sweet_big_calls, sweet_big_hits, sweet_big_moves;
++void sweet_big_prefer_current(void);
++
++static bool
++sweet_big_wanted(thread_t thread)
++{
++	if (os_atomic_load(&sweet_big_on, relaxed) <= 0) {
++		return false;
++	}
++	for (unsigned i = 0; i < SWEET_BIG_THREADS; i++) {
++		if (os_atomic_load(&sweet_big_tid[i], relaxed) == thread_tid(thread)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* A big core that is idle, else one running something less important. pset locked. */
++static processor_t
++sweet_big_choose(processor_set_t pset, thread_t thread)
++{
++	for (int pass = 0; pass < 2; pass++) {
++		for (int cpu = SWEET_BIG_FIRST; cpu <= SWEET_BIG_LAST; cpu++) {
++			processor_t p = processor_array[cpu];
++			if (p == PROCESSOR_NULL || p->processor_set != pset || !p->is_recommended ||
++			    !processor_is_fast_track_candidate_for_realtime_thread(pset, p)) {
++				continue;
++			}
++			if (pass == 0 ? p->state == PROCESSOR_IDLE :
++			    (p->state == PROCESSOR_RUNNING && p->current_pri < thread->sched_pri)) {
++				return p;
++			}
++		}
++	}
++	return PROCESSOR_NULL;
++}
++
++/* Called by the GPU client, without locks, on the thread that submitted. */
++void
++sweet_big_prefer_current(void)
++{
++	thread_t self = current_thread();
++
++	if (sweet_big_on < 0) {
++		int mhz = 0;
++		(void)PE_parse_boot_argn("sweetbig", &mhz, sizeof(mhz));
++		os_atomic_store(&sweet_big_on, mhz > 0, relaxed);
++	}
++	if (sweet_big_on == 0) {
++		return;
++	}
++	if (!sweet_big_wanted(self)) {
++		unsigned slot = os_atomic_inc_orig(&sweet_big_next, relaxed) % SWEET_BIG_THREADS;
++		os_atomic_store(&sweet_big_tid[slot], thread_tid(self), relaxed);
++		printf("SWEET BIG: thread 0x%llx prefers CPUs %d-%d\n", thread_tid(self), SWEET_BIG_FIRST, SWEET_BIG_LAST);
++	}
++	uint32_t calls = os_atomic_inc(&sweet_big_calls, relaxed);
++	if (cpu_number() >= SWEET_BIG_FIRST) {
++		os_atomic_inc(&sweet_big_hits, relaxed);
++	} else {
++		/* A busy thread never blocks and so never gets placed again: do it
++		 * here, but only when a big core is idle right now (unlocked hint). */
++		for (int cpu = SWEET_BIG_FIRST; cpu <= SWEET_BIG_LAST; cpu++) {
++			processor_t p = processor_array[cpu];
++			if (p != PROCESSOR_NULL && p->state == PROCESSOR_IDLE) {
++				uint64_t deadline;
++				clock_interval_to_deadline(20, NSEC_PER_USEC, &deadline);
++				os_atomic_inc(&sweet_big_moves, relaxed);
++				(void)assert_wait_deadline(&sweet_big_next, THREAD_UNINT, deadline);
++				(void)thread_block(THREAD_CONTINUE_NULL);
++				break;
++			}
++		}
++	}
++	if (calls % 4000 == 0) {
++		printf("SWEET BIG: %u submits, %u of them on CPUs %d-%d, %u moves\n", calls,
++		    os_atomic_load(&sweet_big_hits, relaxed), SWEET_BIG_FIRST, SWEET_BIG_LAST,
++		    os_atomic_load(&sweet_big_moves, relaxed));
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ /*
+  *	choose_processor:
+  *
+@@ -5032,6 +5128,15 @@ choose_processor(
+ 
+ 	assert(thread->sched_pri <= MAXPRI);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (sweet_big_wanted(thread)) {
++		processor_t big = sweet_big_choose(pset, thread);
++		if (big != PROCESSOR_NULL) {
++			return big;
++		}
++	}
++#endif
++
+ 	/*
+ 	 * Prefer the hinted processor, when appropriate.
+ 	 */
