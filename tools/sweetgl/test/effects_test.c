@@ -77,6 +77,16 @@ main(int argc, char **argv)
 	call(0, 2, 4, v);
 	assert(fx_ready(o, 28) && o->u[0][7] == 7.0f);
 
+	/* the matrix: none, plain, and after a transform (scale 2, 3 then move 10, 20) */
+	float m[16] = { [0] = .5f, [5] = .25f, [10] = 1, [12] = -1, [13] = -1, [15] = 1 }, r[16];
+	double t[16] = { [0] = 2, [5] = 3, [10] = 1, [12] = 10, [13] = 20, [15] = 1 };
+	const void *pm = m, *pt = t;
+	assert(!fx_matrix(o, r));
+	memcpy(obj + FX_OBJ_MATRIX, &pm, 8);
+	assert(fx_matrix(o, r) && memcmp(r, m, sizeof(m)) == 0);
+	memcpy(obj + FX_OBJ_TRANSFORM, &pt, 8);
+	assert(fx_matrix(o, r) && r[0] == 1.0f && r[5] == .75f && r[12] == 4.0f && r[13] == 4.0f && r[15] == 1.0f);
+
 	/* destroyed: not ours any more; a new object at that address is taken again */
 	memcpy(obj, &vt, 8);
 	assert(fx_find(&gli) == NULL);

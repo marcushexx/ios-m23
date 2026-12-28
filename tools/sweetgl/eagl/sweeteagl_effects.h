@@ -37,6 +37,8 @@
 #define FX_VT_WORDS             0x200u          /* more than the class has; the copy may run into its neighbour */
 #define FX_OBJ_STATE            0x10u
 #define FX_OBJ_DISPATCH         0x7f8u
+#define FX_OBJ_MATRIX           0x7d0u          /* -> the pixel-to-clip matrix in use, float[16] */
+#define FX_OBJ_TRANSFORM        0x2f8u          /* -> double[16] applied before it, or NULL */
 #define FX_STATE_ID             0x10u
 #define FX_STATE_TEXMAT         0x60u           /* unit 0: scale x, y, offset x, y */
 #define FX_STATE_TARGET         0x90u
@@ -80,6 +82,38 @@ fx_state_id(const struct fx_obj *o)
 {
 	const unsigned char *st = fx_ptr(o->obj, FX_OBJ_STATE);
 	return st ? st[FX_STATE_ID] : 0;
+}
+
+/*
+ * The matrix CA would give its own program for this draw, put together as
+ * GLContext::update_shader does. It uploads it only to programs it has, so the
+ * last one uploaded may belong to another element.
+ */
+static bool
+fx_matrix(const struct fx_obj *o, float out[16])
+{
+	const void *p = fx_ptr(o->obj, FX_OBJ_MATRIX), *t = fx_ptr(o->obj, FX_OBJ_TRANSFORM);
+	float m[16];
+	double a[16];
+	if (p == NULL) {
+		return false;
+	}
+	memcpy(m, p, sizeof(m));
+	if (m[0] == 0.0f && m[1] == 0.0f) {
+		return false;                   /* never set */
+	}
+	memcpy(out, m, sizeof(m));
+	if (t != NULL) {
+		memcpy(a, t, sizeof(a));
+		for (unsigned i = 0; i < 16; i++) {
+			double s = 0;
+			for (unsigned k = 0; k < 4; k++) {
+				s += a[i / 4 * 4 + k] * m[k * 4 + i % 4];
+			}
+			out[i] = (float)s;
+		}
+	}
+	return true;
 }
 
 /* a function's value i has comps x count floats */

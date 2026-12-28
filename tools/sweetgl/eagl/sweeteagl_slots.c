@@ -949,9 +949,10 @@ fb_before_draw(void)
  * wanted samples a 2D texture, the vertex colour when it samples none. The
  * shader key is the last one shader_note saw at the builder's failing site.
  * Ids 26-45 are filter shaders written for rectangle textures, whose
- * texcoords are in texels. Positions go through the last pixel-to-clip
- * matrix CA uploaded while that framebuffer was bound (its matrices are
- * ortho with a per-target offset), or one made from the viewport.
+ * texcoords are in texels. Positions go through the matrix CA has for the
+ * draw (fx_matrix). Only where its context is not known: the last one it
+ * uploaded while that framebuffer was bound, which may be another element's
+ * (its matrices are ortho with a per-target offset), or one from the viewport.
  * G9b: off unless SWEETEAGL_FALLBACK=1, since nearly all those draws are
  * full-screen with blend off and covered the screen white.
  * M23: by default (=2) only for filter shaders (ids 26-45) that sample a 2D
@@ -1221,6 +1222,20 @@ fallback_begin(const void *ctx)
 	const GLfloat *m = NULL;
 	for (unsigned i = 0; i < fallback_mats && m == NULL; i++) {
 		m = fallback_mat[i].fb == fb ? fallback_mat[i].m : NULL;
+	}
+	GLfloat cm[16];
+	if (fo != NULL && fx_matrix(fo, cm)) {
+		static unsigned differ;
+		float d = 0.0f;
+		for (unsigned i = 0; m != NULL && i < 16; i++) {
+			d = fmaxf(d, fabsf(m[i] - cm[i]));
+		}
+		if (d > 1e-4f && (++differ <= 12u || (differ & (differ - 1u)) == 0)) {
+			sweetdrm_say("7.7 fallback: id %u fb %d viewport %dx%d: matrix %g %g at %g %g, last uploaded %g %g at "
+			    "%g %g (%u)", want_id, fb, vp[2], vp[3], cm[0], cm[5], cm[12], cm[13], m[0], m[5], m[12], m[13],
+			    differ);
+		}
+		m = cm;
 	}
 	if (m == NULL && vp[2] > 0 && vp[3] > 0) {
 		vm[0] = 2.0f / (GLfloat)vp[2];

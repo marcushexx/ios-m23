@@ -550,8 +550,12 @@ Two differences from iOS found since. Id 28 (`capture_backdrop`, `downsample_8` 
 what is behind an element at less than a quarter of its size as the mean of 16 points; it was a
 plain copy, one point each, so vibrancy had a grainy background to work on. It is now drawn that
 way. Vibrancy also limits its colour to full brightness before the mask, as iOS's software
-renderer does (its Metal shader does not). Whether these are what the user saw is not known.
-Shader tests pass; library not built yet.
+renderer does (its Metal shader does not). 
+The user then said the digits are cut off, which neither explains. A likelier cause: our draws
+placed elements with the last matrix CA uploaded for that framebuffer, but CA uploads it only to
+programs it has, so it could be another element's. We now take the one its context holds for the
+draw (+0x7d0, after the transform at +0x2f8 if set), as its `update_shader` does. The log says when
+the two differ. Not tried on the phone yet.
 
 ## Backlight
 
