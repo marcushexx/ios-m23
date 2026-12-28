@@ -541,3 +541,15 @@ and reused object) and `test/effects_test.py`, which runs the three shaders on
 llvmpipe and compares each pixel with the same arithmetic. The offsets come
 from reading the disassembly and are first tried on the phone. In the log look
 for `7.7 effects:` and `7.7 effect id`.
+
+## Backlight
+
+With the display off the LCD kept glowing: `SweetFramebuffer.cpp` only blacked out the panel
+memory. The light comes from a Kinetic KTZ8864B (I2C address 0x11, SE8, gpio19 and gpio20; this
+phone's device tree and Samsung's NT36672C_TL066FVMC02 panel code, which switches it off with
+register 0x08 = 0). `0110-m23xq-backlight.patch` (`sweetbl=1`, new `sweet_backlight.c`) dims it
+over 12 vsyncs and switches it off and on. It writes only registers 0x05 and 0x08, never the
+panel's bias voltages, and nothing at all unless the chip answers and is lit as the bootloader
+leaves it. The old fade rewrote the panel memory on each vsync, a likely cause of the stutter
+when locking; not measured. The panel itself stays powered. Test:
+`shim/m23xq/test/backlight_test.c`. Kernel not built, not run on the phone yet.

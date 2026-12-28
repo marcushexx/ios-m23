@@ -1,0 +1,324 @@
+Subject: [PATCH] m23xq: fade and switch off the backlight with the display
+
+sweetbl=1: RequestPowerChange(0) only blacked out the panel memory, so the LCD
+kept glowing. Dim the KTZ8864B backlight over 12 vsyncs, switch it off, and
+light it again three vsyncs after the display is asked back on. This also
+replaces the fade that rewrote the whole panel memory on every vsync.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 066b46b..001fa54 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -119,6 +119,7 @@ bsd/dev/sweet_cp.c			standard
+ bsd/dev/sweet_zap.c			standard
+ bsd/dev/sweet_gsvc.c			standard
+ bsd/dev/sweet_cpufreq.c		standard
++bsd/dev/sweet_backlight.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_backlight.c b/bsd/dev/sweet_backlight.c
+new file mode 100644
+index 0000000..f0ddb95
+--- /dev/null
++++ b/bsd/dev/sweet_backlight.c
+@@ -0,0 +1,211 @@
++/*
++ * M23XQ backlight: Kinetic KTZ8864B on I2C (address 0x11, QUPv3 SE8, SDA gpio19,
++ * SCL gpio20), which also makes the panel's bias voltages. The bootloader sets
++ * it up; we only fade its brightness and switch its LED outputs, and never touch
++ * the bias registers. Register 0x08 = 0 is Samsung's own "off" (GPL SM7225
++ * kernel, NT36672C_TL066FVMC02). Nothing else is on this bus on this phone, so
++ * the two pins are clocked by the CPU as open-drain GPIOs: no clock or DMA.
++ * Boot-arg sweetbl=1 enables it. If the chip does not answer or is not lit the
++ * way the bootloader leaves it, nothing is ever written to it.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#ifndef BL_HOST_TEST
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++static volatile uint32_t *bl_pins;
++
++static uint32_t
++bl_rd(uint32_t off)
++{
++	uint32_t v = bl_pins[off / 4];
++	__asm__ volatile ("dsb sy");
++	return v;
++}
++
++static void
++bl_wr(uint32_t off, uint32_t v)
++{
++	bl_pins[off / 4] = v;
++	__asm__ volatile ("dsb sy");
++}
++#endif
++
++int sweet_bl_init(void);
++void sweet_bl_level(unsigned num, unsigned den);
++void sweet_bl_off(void);
++void sweet_bl_on(void);
++
++#define BL_PINS_PA      0x0f113000u     /* TLMM 0x0f100000 + gpio19 */
++#define BL_SDA          0x0000u
++#define BL_SCL          0x1000u
++#define BL_IO           4u
++#define BL_CFG          0x3u            /* GPIO function, pull-up, 2 mA */
++#define BL_OE           (1u << 9)
++#define BL_ADDR         0x11u
++
++#define BL_REG_BRT      0x05u           /* brightness, upper 8 bits */
++#define BL_REG_EN       0x08u
++#define BL_EN           0x10u           /* backlight on; the low bits pick LED strings */
++
++static bool bl_ready;
++static uint8_t bl_brt, bl_en;           /* as the bootloader left them */
++
++/* open drain: drive low, or let the pull-up raise it */
++static void
++bl_pin(uint32_t pin, bool high)
++{
++	bl_wr(pin, BL_CFG | (high ? 0 : BL_OE));
++	delay(4);
++}
++
++static bool
++bl_sda(void)
++{
++	return bl_rd(BL_SDA + BL_IO) & 1u;
++}
++
++static void
++bl_start(void)
++{
++	bl_pin(BL_SDA, true);
++	bl_pin(BL_SCL, true);
++	bl_pin(BL_SDA, false);
++	bl_pin(BL_SCL, false);
++}
++
++static void
++bl_stop(void)
++{
++	bl_pin(BL_SDA, false);
++	bl_pin(BL_SCL, true);
++	bl_pin(BL_SDA, true);
++}
++
++static bool
++bl_bit(bool out)
++{
++	bl_pin(BL_SDA, out);
++	bl_pin(BL_SCL, true);
++	bool in = bl_sda();
++	bl_pin(BL_SCL, false);
++	return in;
++}
++
++/* true if acknowledged */
++static bool
++bl_send(uint8_t v)
++{
++	for (int i = 7; i >= 0; i--) {
++		(void)bl_bit((v >> i) & 1);
++	}
++	return !bl_bit(true);
++}
++
++static bool
++bl_write(uint8_t reg, uint8_t v)
++{
++	bl_start();
++	bool ok = bl_send(BL_ADDR << 1) && bl_send(reg) && bl_send(v);
++	bl_stop();
++	return ok;
++}
++
++static int
++bl_read(uint8_t reg)
++{
++	int v = 0;
++	bl_start();
++	bool ok = bl_send(BL_ADDR << 1) && bl_send(reg);
++	if (ok) {
++		bl_start();
++		ok = bl_send(BL_ADDR << 1 | 1);
++		for (int i = 0; ok && i < 8; i++) {
++			v = v << 1 | bl_bit(true);
++		}
++		if (ok) {
++			(void)bl_bit(true);     /* no more bytes */
++		}
++	}
++	bl_stop();
++	return ok ? v : -1;
++}
++
++int
++sweet_bl_init(void)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("sweetbl", &on, sizeof(on)) || on != 1) {
++		return 0;
++	}
++#ifndef BL_HOST_TEST
++	bl_pins = (volatile uint32_t *)ml_io_map(BL_PINS_PA, 0x2000);
++	if (bl_pins == NULL) {
++		return 0;
++	}
++#endif
++	uint32_t sda = bl_rd(BL_SDA), scl = bl_rd(BL_SCL);
++	bl_wr(BL_SDA + BL_IO, 0);       /* the level when driven */
++	bl_wr(BL_SCL + BL_IO, 0);
++	bl_pin(BL_SDA, true);
++	bl_pin(BL_SCL, true);
++	bool idle = bl_sda() && (bl_rd(BL_SCL + BL_IO) & 1u);
++	int cfg = -1, brt = -1, en = -1, bias = -1;
++	if (idle) {
++		cfg = bl_read(0x02);
++		brt = bl_read(BL_REG_BRT);
++		en = bl_read(BL_REG_EN);
++		bias = bl_read(0x09);
++	}
++	bl_ready = brt > 0 && en > 0 && en != 0xff && (en & BL_EN) && bl_read(BL_REG_EN) == en;
++	printf("SWEET BL: pins were %#x/%#x idle %d, cfg %#x brightness %#x enable %#x bias %#x: %s\n", sda, scl, idle,
++	    cfg, brt, en, bias, bl_ready ? "ready" : "left alone");
++	if (!bl_ready) {
++		bl_wr(BL_SDA, sda);
++		bl_wr(BL_SCL, scl);
++		return 0;
++	}
++	bl_brt = (uint8_t)brt;
++	bl_en = (uint8_t)en;
++	return 1;
++}
++
++/* num/den of the bootloader's brightness, never quite zero */
++void
++sweet_bl_level(unsigned num, unsigned den)
++{
++	if (bl_ready && den != 0 && num <= den) {
++		unsigned v = bl_brt * num / den;
++		(void)bl_write(BL_REG_BRT, (uint8_t)(v ? v : 1));
++	}
++}
++
++void
++sweet_bl_off(void)
++{
++	if (bl_ready) {
++		bool ok = bl_write(BL_REG_EN, 0);
++		printf("SWEET BL: off%s\n", ok ? "" : ", no answer");
++	}
++}
++
++void
++sweet_bl_on(void)
++{
++	if (!bl_ready) {
++		return;
++	}
++	int en = -1;
++	for (int i = 0; i < 3 && en != bl_en; i++) {
++		(void)bl_write(BL_REG_BRT, bl_brt);
++		(void)bl_write(BL_REG_EN, bl_en);
++		en = bl_read(BL_REG_EN);
++	}
++	printf("SWEET BL: on, enable %#x%s\n", en, en == bl_en ? "" : ", WRONG");
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 76fcb1c..4dd90de 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -48,6 +48,11 @@
+ #include "SweetSurface.h"
+ 
+ extern "C" {
++/* bsd/dev/sweet_backlight.c; only the vsync timer calls these after start */
++extern int sweet_bl_init(void);
++extern void sweet_bl_level(unsigned num, unsigned den);
++extern void sweet_bl_off(void);
++extern void sweet_bl_on(void);
+ extern int sweet_console_muted;         /* osfmk/console/serial_console.c */
+ int sweet_gsvc_wait_idle(uint32_t timeout_ms);  /* bsd/dev/sweet_gsvc.c */
+ void flush_dcache64(addr64_t addr, unsigned count, int phys);
+@@ -68,6 +73,8 @@ void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ #include <sys/errno.h>
+ 
+ enum {
++	SWEET_FB_BL_STEPS = 12,         /* vsyncs the backlight takes to fade out */
++	SWEET_FB_BL_WAIT  = 3,          /* vsyncs before it is lit again */
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+ 	kSweetFBSwapBegin               = 4,
+ 	kSweetFBSwapEnd                 = 5,
+@@ -133,6 +140,9 @@ public:
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	bool          fBacklight;     /* the backlight can be faded and switched */
++	bool          fBacklightDown; /* dimmed or off (vsync timer only) */
++	uint32_t      fOnTicks;       /* vsyncs since the display was asked on */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -274,6 +284,7 @@ AppleCLCD::start(IOService *provider)
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	PE_parse_boot_argn("sweetfb_gpusync", &sweet_fb_gpusync, sizeof(sweet_fb_gpusync));
+ 	PE_parse_boot_argn("sweetfb_swapwait", &sweet_fb_swapwait, sizeof(sweet_fb_swapwait));
++	fBacklight = sweet_bl_init() != 0;
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -306,11 +317,22 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	if (fb->fPowerOff) {
+ 		/* Fade out: halve every channel each vsync, then black, then idle. */
+ 		uint32_t step = fb->fFadeStep;
+-		if (step <= 6) {
++		uint32_t last = fb->fBacklight ? SWEET_FB_BL_STEPS : 6;
++		if (step <= last) {
+ 			fb->fFadeStep = step + 1;
+ 		}
++		fb->fOnTicks = 0;
+ 		IOLockUnlock(fb->fLock);
+-		if (step <= 6) {
++		if (fb->fBacklight) {
++			/* dim the light itself, switch it off, then clear the panel for the next time */
++			if (step < last) {
++				fb->fBacklightDown = true;
++				sweet_bl_level(last - 1 - step, last);
++			} else if (step == last) {
++				sweet_bl_off();
++				bzero((void *)fb->fPixels, (size_t)fb->fHeight * fb->fRowBytes);
++			}
++		} else if (step <= 6) {
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
+ 				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+ 				for (uint32_t x = 0; x < fb->fWidth; x++) {
+@@ -321,6 +343,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
++	/* light again once the first frame had time to reach the panel */
++	bool light = fb->fBacklightDown && ++fb->fOnTicks > SWEET_FB_BL_WAIT;
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+@@ -344,6 +368,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		IOLockUnlock(fb->fLock);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
++	if (light) {
++		fb->fBacklightDown = false;
++		sweet_bl_on();
++	}
+ 	if ((count % 300) == 0) {
+ 		sweet_fb_sync_report();
+ 	}
