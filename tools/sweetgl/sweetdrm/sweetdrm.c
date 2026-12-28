@@ -178,7 +178,8 @@ time_take(enum sweetdrm_time_kind kind, char *buf, size_t len)
  * suballocation heap blocks, cleaned in full at each submit. For own BOs of at
  * least SAMPLE_MIN, every SAMPLE_EVERY-th clean keeps a copy, and the next
  * clean counts the SAMPLE_PAGE pages that differ from it: how much of the
- * block one submit really writes. SWEETDRM_SAMPLE=0 turns it off.
+ * block one submit really writes. M23: off (it copies and compares 4 MiB at a
+ * time, a hitch in the frame it lands in) unless SWEETDRM_SAMPLE=1.
  */
 #define SAMPLE_MIN      (1u << 20)
 #define SAMPLE_EVERY    64u
@@ -492,14 +493,19 @@ get_param(struct drm_msm_param *p)
  * pages (protecting them again). Faults that are not ours go to the handler
  * that was there before. SWEETDRM_HEAPWP=0 (read at each new heap block) keeps
  * G7z's sub-BO ranges.
+ * M23: 2900 faults a second while scrolling, mostly the same few pages. A page
+ * that faulted stays writable for WP_HOT cleans and is cleaned at each of them
+ * whether written or not (16 KiB, far cheaper than a signal and two mprotects).
  */
 #define WP_BLOCKS       64u
+#define WP_HOT          8u
 #define WP_MAX_PAGES    1024u
 
 struct wp_block {
 	uintptr_t start;                /* 0 = free; set last, cleared first */
 	size_t size;
 	uint8_t written[WP_MAX_PAGES / 8]; /* pages (wp_page bytes) written since they were protected */
+	uint8_t hot[WP_MAX_PAGES];      /* cleans before a written page is protected again; 0 and 1: at the next */
 };
 static struct wp_block wps[WP_BLOCKS];
 static size_t wp_page;
@@ -518,6 +524,7 @@ wp_fault(int sig, siginfo_t *si, void *uc)
 		size_t p = (a - s) / wp_page;
 		/* writable first, then noted: a clean in between protects it again and the write faults anew */
 		if (mprotect((void *)(s + p * wp_page), wp_page, PROT_READ | PROT_WRITE) == 0) {
+			__atomic_store_n(&wps[i].hot[p], (uint8_t)WP_HOT, __ATOMIC_SEQ_CST);
 			__atomic_or_fetch(&wps[i].written[p / 8], (uint8_t)(1u << (p % 8)), __ATOMIC_SEQ_CST);
 			__atomic_add_fetch(&wp_faults, 1u, __ATOMIC_RELAXED);
 			return;
@@ -582,6 +589,7 @@ wp_add(struct bo *b)
 	}
 	wps[i].size = (size_t)b->size;
 	memset(wps[i].written, 0xff, sizeof wps[i].written);
+	memset(wps[i].hot, 0, sizeof wps[i].hot);
 	__atomic_store_n(&wps[i].start, s, __ATOMIC_RELEASE);
 	b->wp = i + 1;
 }
@@ -801,6 +809,7 @@ clean_heap(struct bo *b)
  * Lock held. G8a: clean a write-protected heap block's written pages, in runs:
  * each run's marks cleared, then protected, then cleaned, so a write before
  * the protect is in this clean and one after it faults and is marked again.
+ * A hot page keeps its mark and stays writable: the next clean takes it again.
  */
 static uint64_t
 clean_wp(struct bo *b)
@@ -814,12 +823,23 @@ clean_wp(struct bo *b)
 			continue;
 		}
 		size_t q = p;
-		while (q < pages && wp_written(b, q)) {
-			__atomic_and_fetch(&w->written[q / 8], (uint8_t)~(1u << (q % 8)), __ATOMIC_SEQ_CST);
-			q++;
+		bool failed = false;
+		while (q < pages && wp_written(b, q) && !failed) {
+			uint8_t hot = __atomic_load_n(&w->hot[q], __ATOMIC_SEQ_CST);
+			if (hot > 1) {
+				__atomic_store_n(&w->hot[q], (uint8_t)(hot - 1), __ATOMIC_SEQ_CST);
+				q++;
+				continue;
+			}
+			size_t c = q;           /* a run of pages to protect */
+			while (q < pages && wp_written(b, q) && __atomic_load_n(&w->hot[q], __ATOMIC_SEQ_CST) <= 1) {
+				__atomic_and_fetch(&w->written[q / 8], (uint8_t)~(1u << (q % 8)), __ATOMIC_SEQ_CST);
+				q++;
+			}
+			failed = mprotect((uint8_t *)b->cpu + c * wp_page, (q - c) * wp_page, PROT_READ) != 0;
 		}
 		uint8_t *at = (uint8_t *)b->cpu + p * wp_page;
-		if (mprotect(at, (q - p) * wp_page, PROT_READ) != 0) {
+		if (failed) {
 			say("heap write-protect: mprotect of bo %u failed: %s; back to sub-BO ranges", b->handle, strerror(errno));
 			wp_remove(b);
 			dcache_clean_invalidate(b->cpu, b->size);
@@ -843,8 +863,8 @@ sample_changes(struct bo *b, bool after)
 	static int on = -1;
 	if (on < 0) {
 		const char *v = getenv("SWEETDRM_SAMPLE");
-		on = !(v && v[0] == '0');
-		say("submit: count pages of large own BOs changed between cleans: %s", on ? "on" : "off (SWEETDRM_SAMPLE=0)");
+		on = v && v[0] == '1';
+		say("submit: count pages of large own BOs changed between cleans: %s", on ? "on" : "off (SWEETDRM_SAMPLE=1 is on)");
 	}
 	if (!on || b->surface_id || b->size < SAMPLE_MIN) {
 		return;

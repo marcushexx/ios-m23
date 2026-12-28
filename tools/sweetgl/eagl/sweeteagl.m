@@ -248,11 +248,13 @@ open_display(void)
 {
 	/* G7s: inorder (no batch reordering) with the client clean (G7r) ended the flashing; neither did alone */
 	setenv("FD_MESA_DEBUG", "nogmem,noubwc,inorder", 0);
-	setenv("GALLIUM_THREAD", "0", 0);
+	/* M23: Mesa's driver half on its own thread, so a frame's drawing uses both fast cores. A glFlush still
+	 * waits for it. sweetenv=...;backboardd:GALLIUM_THREAD=0 puts it back on the caller's thread. */
+	setenv("GALLIUM_THREAD", "1", 0);
 	/* G7y: test whether fwidth() on mediump (fp16) values makes the striped Clock hands */
 	setenv("IR3_SHADER_DEBUG", "nofp16", 0);
-	sweetdrm_say("7.7 eagl: FD_MESA_DEBUG=%s IR3_SHADER_DEBUG=%s", getenv("FD_MESA_DEBUG"),
-	    getenv("IR3_SHADER_DEBUG"));
+	sweetdrm_say("7.7 eagl: FD_MESA_DEBUG=%s IR3_SHADER_DEBUG=%s GALLIUM_THREAD=%s", getenv("FD_MESA_DEBUG"),
+	    getenv("IR3_SHADER_DEBUG"), getenv("GALLIUM_THREAD"));
 	/* ENODEV: no SweetGPU service yet; anything else (EPERM: not allowed to open it) is final */
 	unsigned waited = 0;
 	int fd;

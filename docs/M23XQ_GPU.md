@@ -555,7 +555,27 @@ The user then said the digits are cut off, which neither explains. A likelier ca
 placed elements with the last matrix CA uploaded for that framebuffer, but CA uploads it only to
 programs it has, so it could be another element's. We now take the one its context holds for the
 draw (+0x7d0, after the transform at +0x2f8 if set), as its `update_shader` does. The log says when
-the two differ. Not tried on the phone yet.
+the two differ.
+
+**Phone, 2026-12-28, that library:** the clock is whole, the user confirms. The log shows the two
+matrices did differ for the clock's passes (e.g. id 20: offset -1.47 -2.26, last uploaded
+-1.06 -1.31).
+
+## Towards a steady 60 frames a second
+
+That run reached 286 presents in 5 s (57 a second) while scrolling, 232 and 255 in the periods
+before it. The GPU is waited for 2 ms a frame. backboardd used 4.9 s of CPU in 5 s, of which GL
+calls 3.6 s: the CPU is the limit. Changes, not built or run on the phone yet:
+
+- `GALLIUM_THREAD=1` (Mesa's normal setting; the port had it off): Mesa's driver half runs on its
+  own thread, so drawing can use both fast cores. A `glFlush` still waits for that thread, so a swap
+  comes after its frame's submit, as before. Undo without a new library:
+  `sweetenv=...;backboardd:GALLIUM_THREAD=0`.
+- `mesa/0006`: Mesa blocks SIGBUS in its threads, but sweetdrm's write tracking works by it, so the
+  first write from the new thread would have killed backboardd. Also raises that thread's priority.
+- Write tracking took 14687 faults in those 5 s. A page that faulted now stays writable for 8
+  cleans.
+- The debugging copies and compares of 4 MiB blocks are off (`SWEETDRM_SAMPLE=1` turns them on).
 
 ## Backlight
 

@@ -6,6 +6,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -204,10 +205,29 @@ cpu_prep(int fd, uint32_t h, uint32_t op, int64_t ms)
 	return drmCommandWrite(fd, DRM_MSM_GEM_CPU_PREP, &r, sizeof(r));
 }
 
+/* M23: Mesa writes a heap block on one thread while the other submits */
+static uint8_t *wr_at;
+static size_t wr_page;
+
+static void *
+writer(void *arg)
+{
+	(void)arg;
+	for (uint32_t i = 1; i <= 40000; i++) {
+		volatile uint32_t *p = (volatile uint32_t *)(void *)(wr_at + (i * 7 % 32) * wr_page);
+		p[i % 64] = i;
+		if (p[i % 64] != i) {
+			return "lost";
+		}
+	}
+	return NULL;
+}
+
 int
 main(void)
 {
 	int ret;
+	setenv("SWEETDRM_SAMPLE", "1", 1);
 	sweetdrm_set_backend(&fake);
 
 	CHECK(drmOpenWithType("amdgpu", NULL, DRM_NODE_RENDER) < 0);
@@ -427,15 +447,38 @@ main(void)
 	phb[5 * pg + 2] = 4;
 	phb[7 * pg] = 5;
 	CHECK(submit(fd, shb, 1, cmd, 1, &fence) == 0);         /* clean 3: pages 5 and 7, protected again */
-	phb[7 * pg + 9] = 6;                                    /* faults again */
+	phb[7 * pg + 9] = 6;                                    /* still writable: no fault */
 	CHECK(phb[5 * pg + 1] == 3 && phb[7 * pg + 9] == 6);
-	CHECK(submit(fd, shb, 1, cmd, 1, &fence) == 0);         /* clean 4: page 7 */
+	CHECK(submit(fd, shb, 1, cmd, 1, &fence) == 0);         /* clean 4: both again */
 	sweetdrm_time_report(10);
 	char want[120];
-	snprintf(want, sizeof want, "heap ranges %zu heap skipped %zu heap write faults 3", 3 * pg >> 10,
-	    ((3u << 20) - 3 * pg) >> 10);   /* cleans 2-4 */
+	snprintf(want, sizeof want, "heap ranges %zu heap skipped %zu heap write faults 2", 4 * pg >> 10,
+	    ((3u << 20) - 4 * pg) >> 10);   /* cleans 2-4 */
 	CHECK(strstr(last_sclean, want) != NULL);
 	CHECK(strstr(last_report, "heap block, write-protected: unreported 0 first -1") != NULL);
+	/* M23: after 8 cleans the pages are protected again; untouched they are skipped, a write faults anew */
+	for (int i = 0; i < 6; i++) {
+		CHECK(submit(fd, shb, 1, cmd, 1, &fence) == 0);
+	}
+	sweetdrm_time_report(11);
+	CHECK(submit(fd, shb, 1, cmd, 1, &fence) == 0);
+	sweetdrm_time_report(12);
+	CHECK(strstr(last_sclean, "heap ranges 0 heap skipped 1024 heap write faults 0") != NULL);
+	phb[5 * pg] = 9;
+	CHECK(submit(fd, shb, 1, cmd, 1, &fence) == 0);
+	sweetdrm_time_report(13);
+	snprintf(want, sizeof want, "heap ranges %zu heap skipped %zu heap write faults 1", pg >> 10,
+	    ((1u << 20) - pg) >> 10);
+	CHECK(strstr(last_sclean, want) != NULL && phb[5 * pg] == 9);
+	pthread_t wt;
+	void *lost = NULL;
+	wr_at = phb;
+	wr_page = pg;
+	CHECK(pthread_create(&wt, NULL, writer, NULL) == 0);
+	for (int i = 0; i < 3000; i++) {
+		CHECK(submit(fd, shb, 1, cmd, 1, &fence) == 0);
+	}
+	CHECK(pthread_join(wt, &lost) == 0 && lost == NULL);
 	CHECK(drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &(struct drm_gem_close){ .handle = hb }) == 0);
 	retire_all();
 	sweetdrm_set_surface_hooks(NULL);

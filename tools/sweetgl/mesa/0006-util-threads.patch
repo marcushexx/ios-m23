@@ -1,0 +1,42 @@
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -84,6 +84,11 @@
+     * that tracking mechanism.
+     */
+    sigdelset(&new_set, SIGSEGV);
++#ifdef __APPLE__
++   /* sweet: sweetdrm write-protects heap blocks and catches the first write to
++    * a page, which is a SIGBUS here. Blocked, it would kill the process. */
++   sigdelset(&new_set, SIGBUS);
++#endif
+    pthread_sigmask(SIG_BLOCK, &new_set, &saved_set);
+    ret = thrd_create(thrd, thread_routine, paramp);
+    pthread_sigmask(SIG_SETMASK, &saved_set, NULL);
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -35,6 +35,11 @@
+ #include "util/timespec.h"
+ #include "u_process.h"
+ 
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
++
+ #if defined(__linux__)
+ #include <sys/time.h>
+ #include <sys/resource.h>
+@@ -265,6 +270,13 @@
+       u_thread_setname(name);
+    }
+ 
++#ifdef __APPLE__
++   /* sweet: the renderer waits for this thread at each flush, so it must not
++    * queue behind background work */
++   if (!strcmp(queue->name, "gdrv"))
++      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
++
+    while (1) {
+       struct util_queue_job job;
+ 
