@@ -15,6 +15,7 @@
 
 #include "xf86drm.h"
 
+int sweetdrm_no_prime(int fd, int prime_fd, uint32_t *handle);
 #define drmPrimeFDToHandle sweetdrm_no_prime
 #include "sweet/sweetdrm.c"
 #undef drmPrimeFDToHandle
