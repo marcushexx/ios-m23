@@ -565,7 +565,7 @@ matrices did differ for the clock's passes (e.g. id 20: offset -1.47 -2.26, last
 
 That run reached 286 presents in 5 s (57 a second) while scrolling, 232 and 255 in the periods
 before it. The GPU is waited for 2 ms a frame. backboardd used 4.9 s of CPU in 5 s, of which GL
-calls 3.6 s: the CPU is the limit. Changes, not built or run on the phone yet:
+calls 3.6 s: the CPU is the limit. Changes:
 
 - `GALLIUM_THREAD=1` (Mesa's normal setting; the port had it off): Mesa's driver half runs on its
   own thread, so drawing can use both fast cores. A `glFlush` still waits for that thread, so a swap
@@ -576,6 +576,30 @@ calls 3.6 s: the CPU is the limit. Changes, not built or run on the phone yet:
 - Write tracking took 14687 faults in those 5 s. A page that faulted now stays writable for 8
   cleans.
 - The debugging copies and compares of 4 MiB blocks are off (`SWEETDRM_SAMPLE=1` turns them on).
+
+**Phone, 2026-12-28, that library:** the user reports it runs really nicely. No stall apart from the
+deliberate self-test, backboardd did not crash. The busiest period had 266 presents in 5 s (53 a
+second), so a steady 60 is not shown. The caller's GL time per present fell from 12.7 to 7.1 ms and
+backboardd's CPU time from 17.2 to 13.3 ms, comparing the busiest period of each run (not the same
+scrolling, so a rough comparison).
+
+## Apps without Metal (same run)
+
+- **Settings crash** (some pages): a call to address 0 in CoreImage `CI::GLContext::init`, from
+  MobileIcons' `_MI_sharedIconCompositorContext`: with no Metal device CoreImage asks for an
+  OpenGL ES context, and only backboardd has our library. A Metal device for apps should avoid it.
+- **Photos is black**: it starts and does not crash. ios-sweet-gpu's notes blame the missing
+  sandbox extension for `kTCCServicePhotos` (our stand-in answers op 5 and 6 with ENOENT); this log
+  has `SWEET Sandbox: tccd op 5` too. Their patch 0176 issues the tokens. Not confirmed here.
+- **Phone is black**: it starts and does not crash. Cause unknown.
+
+## Metal: what exists
+
+ios-sweet-gpu (MIT) has a working but partial Metal driver, RedwoodMetal, for the Adreno 618, on the
+same iOS build: 15 of 19 of its own tests pass. Drawing the whole interface with it is slow and has
+faults. Its boot-arg `sweetmetal_procs=` offers the device only to named processes, so apps could use
+Metal while backboardd keeps our OpenGL. To do: its kernel interface (0082, 0083 and later) against
+our SweetGPU service, the Adreno 619's settings, and a build on GitHub.
 
 ## Backlight
 
