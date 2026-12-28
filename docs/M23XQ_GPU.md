@@ -507,3 +507,10 @@ clock; it is not proven. The library now draws small filter passes (shader ids 2
 half the panel) as plain copies, without the filter's effect, and logs the others it skips. Its
 diagnostics (framebuffer read-back, glGetError after every call and three more) are off by
 default: 89 read-backs ran in this boot, each waiting for the GPU. Library not built yet.
+
+**Phone, new library and `m23-gpu7h-boot.img` (sweetbig=2208):** the user reports the lock
+screen clock is back and scrolling is smooth. The 763x413 pass is shader id 45, now drawn as a
+plain copy. CPUs 6-7 count 2208 MHz with L3 at 1459 MHz; 98 % of 20000 submits ran on them. At
+most 250 presents in 5 s (50 a second, 44 before). No GPU stall. Still not drawn: full-screen
+passes with ids 20, 45, 61 and 66 and one 765x415 pass with id 20. Preferences crashed once
+(signal 5), cause not known.
