@@ -1,0 +1,37 @@
+name: sweetmetal
+
+# The RedwoodMetal plug-in (Metal for chosen apps) and its Mesa shader library
+# on SweetGPU; docs/M23XQ_GPU.md, tools/sweetmetal/README.md.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # same Xcode / iPhoneOS SDK as sweetgl.yml
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          brew install bison ninja gpatch
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install meson==1.5.2 mako==1.3.5 pyyaml==6.0.2 packaging==24.1
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: bash tools/sweetmetal/build.sh "$RUNNER_TEMP/metal" out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sweetmetal
+          path: out/
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: metal-meson-logs
+          path: ${{ runner.temp }}/metal/build/meson-logs/

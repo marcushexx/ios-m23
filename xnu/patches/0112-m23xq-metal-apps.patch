@@ -1,0 +1,123 @@
+Subject: [PATCH] m23xq: offer SweetGPU and the Metal plug-in to chosen apps
+
+sweetmetal=1 publishes the RedwoodMetal plug-in on the IOAcceleratorES
+stand-in; the processes in sweetmetal_procs= may open SweetGPU. Without the
+boot-args nothing changes. metaltest's output goes to the log by default.
+
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 291a546..bb86979 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -158,7 +158,7 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+  * SWEET: daemons started by launchd write stdout/stderr to /dev/null, and
+  * pointing a launchd job at /dev/console stops it from launching at all
+  * (backboardd, v8 image). Instead, what the processes named in boot-arg
+- * sweetnull (comma separated, default "backboardd,SpringBoard") write to
++ * sweetnull (comma separated, default "backboardd,SpringBoard,metaltest") write to
+  * /dev/null goes to the console (and so to the persistent log) as
+  * "|name| text". sweetnull=- turns it off.
+  */
+@@ -170,7 +170,7 @@ sweet_null_tee(char *name, size_t len)
+ {
+ 	if (!sweet_null_parsed) {
+ 		if (!PE_parse_boot_argn("sweetnull", sweet_null_names, sizeof(sweet_null_names))) {
+-			strlcpy(sweet_null_names, "backboardd,SpringBoard", sizeof(sweet_null_names));
++			strlcpy(sweet_null_names, "backboardd,SpringBoard,metaltest", sizeof(sweet_null_names));
+ 		}
+ 		sweet_null_parsed = 1;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetAccel.cpp b/iokit/Kernel/arm/SweetAccel.cpp
+index dea2d5c..eb241b4 100644
+--- a/iokit/Kernel/arm/SweetAccel.cpp
++++ b/iokit/Kernel/arm/SweetAccel.cpp
+@@ -8,6 +8,11 @@
+  * lookup still finds nothing (sweetgl replaces that path). It matches with
+  * SweetGPU, once the GPU service is ready, so CA waits for the GPU for up to
+  * those 30 s. Off unless the boot-arg sweetaccel=1.
++ *
++ * sweetmetal=1 adds the names Metal's discovery reads (MTLRegisterDevices opens
++ * /System/Library/Extensions/<name>.bundle and asks it for the class), for the
++ * RedwoodMetal plug-in. It gives a device only to the processes in
++ * sweetmetal_procs; in the others Metal finds none, as before.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -40,8 +45,15 @@ IOAcceleratorES::start(IOService *provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	uint32_t metal = 0;
++	(void)PE_parse_boot_argn("sweetmetal", &metal, sizeof(metal));
++	if (metal != 0) {
++		setProperty("MetalPluginName", "RedwoodMetal");
++		setProperty("MetalPluginClassName", "RedwoodMetalDevice");
++	}
+ 	registerService();
+-	IOLog("SWEET ACCEL: IOAcceleratorES stand-in registered (no Metal or GLES plugin)\n");
++	IOLog("SWEET ACCEL: IOAcceleratorES stand-in registered (%s)\n",
++	    metal ? "Metal plugin RedwoodMetal" : "no Metal or GLES plugin");
+ 	return true;
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 3f701da..ad0c886 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -244,6 +244,42 @@ public:
+ 
+ OSDefineMetaClassAndStructors(SweetGPUUserClient, IOUserClient);
+ 
++/*
++ * sweetmetal=1 sweetmetal_procs=<name>,<name>...: the processes RedwoodMetal
++ * offers its Metal device to (the plug-in reads the same list) may open
++ * SweetGPU too. "*" is every process. Any client's command buffers can reach
++ * every buffer in the one GPU address space, so keep the list short.
++ */
++static bool
++sweet_gpu_metal_proc(const char *name)
++{
++	uint32_t on = 0;
++	char list[128] = "";
++	if (!PE_parse_boot_argn("sweetmetal", &on, sizeof(on)) || on == 0 ||
++	    !PE_parse_boot_argn("sweetmetal_procs", list, sizeof(list))) {
++		return false;
++	}
++	list[sizeof(list) - 1] = '\0';
++	if (list[0] == '*' && list[1] == '\0') {
++		return true;
++	}
++	size_t want = strlen(name);
++	for (const char *p = list; *p != '\0';) {
++		size_t n = 0;
++		while (p[n] != '\0' && p[n] != ',') {
++			n++;
++		}
++		if (n == want && n != 0 && strncmp(p, name, n) == 0) {
++			return true;
++		}
++		p += n;
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return false;
++}
++
+ bool
+ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+@@ -258,10 +294,11 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ 	char user[32] = "";
+ 	bool named = !root && PE_parse_boot_argn("sweetgpuuser", user, sizeof(user)) && user[0] != '\0' &&
+ 	    strncmp(user, name, sizeof(name)) == 0;
++	bool metal = !root && !named && sweet_gpu_metal_proc(name);
+ 	IOLog("SWEET GPUUC: open by %s (pid %d, type %u): %s\n", name, proc_selfpid(), (unsigned)type,
+-	    !root && !named ? "refused, not root" : type != 0 ? "refused, type is not 0" :
+-	    named ? "accepted (sweetgpuuser)" : "accepted");
+-	if ((!root && !named) || type != 0) {
++	    !root && !named && !metal ? "refused, not root" : type != 0 ? "refused, type is not 0" :
++	    metal ? "accepted (sweetmetal_procs)" : named ? "accepted (sweetgpuuser)" : "accepted");
++	if ((!root && !named && !metal) || type != 0) {
+ 		return false;
+ 	}
+ 	uc_next("IOUserClient::initWithTask");

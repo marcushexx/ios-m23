@@ -601,6 +601,23 @@ faults. Its boot-arg `sweetmetal_procs=` offers the device only to named process
 Metal while backboardd keeps our OpenGL. To do: its kernel interface (0082, 0083 and later) against
 our SweetGPU service, the Adreno 619's settings, and a build on GitHub.
 
+**Step 1, written, not built or run on the phone:** `tools/sweetmetal` puts our `sweetdrm` under the
+driver in place of its own kernel layer, so its kernel patches are not needed. Patch 0112 publishes
+the plug-in (`sweetmetal=1`) and lets the processes in `sweetmetal_procs=` open SweetGPU. First only
+`metaltest`, a program that draws off screen and logs PASS or FAIL per feature; apps after that.
+
+Open points:
+
+- All clients share one GPU address space and one ring, so a bad app can stall the GPU for the
+  whole interface.
+- The driver was written for write-combined buffers. Ours are cached: a buffer the GPU wrote and
+  the CPU reads through a pointer it kept may show old data. The self-test's buffer tests tell.
+- `CAMetalLayer` (games, Camera) uses the donor's own surface requests in `redwooddrawable.m`,
+  which are not connected.
+- IOSurfaces whose rows we repack (patch 0106) are not handled here.
+
+**Photos:** patch 0111 answers sandbox extension issue and consume (`sweetsbext=0` turns it off).
+
 ## Backlight
 
 With the display off the LCD kept glowing: `SweetFramebuffer.cpp` only blacked out the panel
