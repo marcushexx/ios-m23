@@ -72,8 +72,9 @@ ios() {
 }
 mkdir -p obj
 jobs=()
+# a6xx.hpp's fui() is constexpr with __builtin_signbit, which Apple's clang only takes at run time; nothing needs it before
 for f in pm4 gpu command compute texture render link compiler metallib c_api fake_gpu; do
-	ios clang++ -std=c++17 -I"$A/include" -I"$A" -DARCTURUS_ENGINE_MESA "${MESAFLAGS[@]}" \
+	ios clang++ -std=c++17 -Wno-invalid-constexpr -I"$A/include" -I"$A" -DARCTURUS_ENGINE_MESA "${MESAFLAGS[@]}" \
 		-c "$A/src/$f.cpp" -o obj/$f.o & jobs+=($!)
 done
 ios clang++ -std=c++17 -Wall -Wextra -I"$A/include" -Idrm -I"$M/include" -c "$HERE/sweet_transport.cpp" \
