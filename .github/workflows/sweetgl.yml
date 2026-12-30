@@ -8,6 +8,10 @@ name: sweetgl
 # EAGL shim (libsweeteagl) and sweetgl-eagltri, which drives it as CA does.
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macos-15 or macos-15-intel (separate queues)
+        default: macos-15
 
 env:
   MESA_TAG: mesa-26.2.5
@@ -16,7 +20,7 @@ env:
 jobs:
   build:
     # same Xcode / iPhoneOS SDK as xnu.yml
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
