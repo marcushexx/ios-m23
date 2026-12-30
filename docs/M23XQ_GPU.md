@@ -681,3 +681,26 @@ and use more battery. Test: `shim/m23xq/test/ddr_test.c` (7 cases pass). Not bui
 
 The black Phone app is probably the case in NOTES.md: its main thread waits for voicemail, which needs
 the modem. Not confirmed here; `m23-gpu8c-boot.img` would show it.
+
+## Frames shown in place (patch 0114)
+
+Every frame was copied by the CPU from backboardd's surface (1125x2436) into the boot framebuffer.
+`0114-m23xq-scanout.patch` points the display pipe at the surface itself. The idea is veux's zero-copy
+present and the Pixel 3 port's 0145 (MIT). Differences here: no scaler (we show the frame 1:1, cropped),
+any of the four pipes, and only 8 buffers of 16 MiB from 0xe0000000, because our backboardd keeps two frames.
+
+- `sweetscan=0` (default) off, `1` logs the display and SMMU registers, `2` uses it. Unexpected registers,
+  a translated display stream or a flip that does not take: frames are copied as before.
+- backboardd draws into two surfaces in turn, so a swap returns only when the display has left the other one.
+  A frame that misses the 16.7 ms deadline therefore waits for the next one: this may cost frames when drawing
+  is slow. Compare `SWEET FBSYNC` and `SWEET SCAN` with and without it.
+- `SWEET SCAN` also logs how long the copy takes; that was never measured.
+- The buffers are outside XNU's RAM, where `flush_dcache64` by physical address panics, so SweetGPU skips them.
+
+Test: `shim/m23xq/test/scanout_test.c`. Not built or run on the phone yet: which pipe the bootloader
+uses, and whether the display can read 0xe0000000, are unknown until then.
+
+## Reinstall (December 2026)
+
+The first start on a fresh iOS disk stays on the Apple logo for 15 to 30 minutes: LaunchServices registers
+about 170 apps, roughly 5 s each, and SpringBoard waits for it. Later starts take about 2 minutes.

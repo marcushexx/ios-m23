@@ -1,0 +1,584 @@
+From: m23xq port
+Subject: [PATCH] m23xq: show backboardd frames in place
+
+sweetscan=2 points the display pipe at the frame instead of copying it.
+Off by default; anything unexpected keeps the copy. After veux and the
+Pixel 3 port 0145 (MIT).
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 001fa54..ef02a41 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -120,6 +120,7 @@ bsd/dev/sweet_zap.c			standard
+ bsd/dev/sweet_gsvc.c			standard
+ bsd/dev/sweet_cpufreq.c		standard
+ bsd/dev/sweet_backlight.c		standard
++bsd/dev/sweet_scanout.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_scanout.c b/bsd/dev/sweet_scanout.c
+new file mode 100644
+index 0000000..e7c4846
+--- /dev/null
++++ b/bsd/dev/sweet_scanout.c
+@@ -0,0 +1,205 @@
++/*
++ * M23XQ scanout: point the display pipe the bootloader left running at another
++ * linear 32-bit buffer of the same visible size, instead of copying frames into
++ * the splash memory. Idea and flush handling from veux's zero-copy present and
++ * the Pixel 3 port's 0145 (andyleenz/pixel3-ios), MIT. No scaler here: iOS's
++ * frame is shown 1:1, cropped, as the CPU copy does, so only the source
++ * address, stride and x/y change.
++ * Boot-arg sweetscan: 0 = off (default), 1 = only log what is there, 2 = use it.
++ * Anything unexpected at start (more than one pipe, other size, the display's
++ * SMMU stream translated) leaves it off, with nothing written.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#ifndef SO_HOST_TEST
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void IOSleep(unsigned ms);
++
++static volatile uint32_t *so_mdp, *so_smmu;
++
++static uint32_t
++so_rd(uint32_t off)
++{
++	return so_mdp[off / 4];
++}
++
++static void
++so_wr(uint32_t off, uint32_t v)
++{
++	so_mdp[off / 4] = v;
++	__asm__ volatile ("dsb sy");
++}
++
++static uint32_t
++so_smmu_rd(uint32_t off)
++{
++	return so_smmu[off / 4];
++}
++
++static bool
++so_map(void)
++{
++	so_mdp = (volatile uint32_t *)ml_io_map(0x0ae00000, 0x84000);
++	so_smmu = (volatile uint32_t *)ml_io_map(0x15000000, 0x1000);
++	return so_mdp != NULL && so_smmu != NULL;
++}
++#endif
++
++int sweet_so_init(uint64_t phys, uint32_t w, uint32_t h, uint32_t stride);
++bool sweet_so_flip(uint32_t pa, uint32_t stride, uint32_t x, uint32_t y);
++bool sweet_so_restore(void);
++
++#define SO_CTL          0x2000u         /* CTL0 */
++#define SO_CTL_FLUSH    (SO_CTL + 0x18u)
++#define SO_SRC_SIZE     0x00u
++#define SO_SRC_XY       0x08u
++#define SO_OUT_SIZE     0x0cu
++#define SO_SRC0_ADDR    0x14u
++#define SO_YSTRIDE0     0x24u
++#define SO_QSEED_OP     0xa04u          /* VIG only */
++#define SO_SID          0x800u          /* mdss_mdp's stream, device tree */
++#define SO_LATCH_MS     50u
++
++static const struct {
++	const char *name;
++	uint32_t base, flush;
++} so_pipes[4] = {
++	{ "VIG0", 0x5000, 1u << 0 }, { "DMA0", 0x25000, 1u << 11 },
++	{ "DMA1", 0x27000, 1u << 12 }, { "DMA2", 0x29000, 1u << 24 },
++};
++
++static int so_pipe = -1;                /* the pipe in use, or -1: off */
++static uint32_t so_xy, so_addr, so_stride;      /* as the bootloader left them */
++
++/* true if the SMMU lets the display's addresses through untranslated */
++static bool
++so_smmu_bypassed(void)
++{
++	uint32_t cr0 = so_smmu_rd(0x0), id0 = so_smmu_rd(0x20), n = id0 & 0xffu;
++	if (cr0 & 1u) {
++		printf("SWEET SCAN: SMMU off as a whole (sCR0 0x%08x)\n", cr0);
++		return true;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t smr = so_smmu_rd(0x800u + 4u * i);
++		uint32_t mask = (smr >> 16) & 0x7fffu;
++		if (!(smr & 0x80000000u) || ((smr ^ SO_SID) & 0x7fffu & ~mask) != 0) {
++			continue;
++		}
++		uint32_t s2cr = so_smmu_rd(0xc00u + 4u * i);
++		printf("SWEET SCAN: SMMU stream 0x%x: SMR%u 0x%08x S2CR 0x%08x\n", SO_SID, i, smr, s2cr);
++		return ((s2cr >> 16) & 3u) == 1u;
++	}
++	printf("SWEET SCAN: SMMU stream 0x%x matches nothing, sCR0 0x%08x\n", SO_SID, cr0);
++	return !(cr0 & (1u << 10));     /* USFCFG: unmatched streams fault */
++}
++
++/* the flush bit clears when the next frame starts with the new registers */
++static bool
++so_latch(void)
++{
++	uint32_t bit = so_pipes[so_pipe].flush;
++	so_wr(SO_CTL_FLUSH, bit);
++	for (uint32_t i = 0; so_rd(SO_CTL_FLUSH) & bit; i++) {
++		if (i == SO_LATCH_MS) {
++			return false;
++		}
++		IOSleep(1);
++	}
++	return true;
++}
++
++static bool
++so_point(uint32_t addr, uint32_t stride, uint32_t xy)
++{
++	uint32_t b = so_pipes[so_pipe].base;
++	so_wr(b + SO_SRC_XY, xy);
++	so_wr(b + SO_YSTRIDE0, stride);
++	so_wr(b + SO_SRC0_ADDR, addr);
++	return so_latch();
++}
++
++/* nonzero: frames can be flipped */
++int
++sweet_so_init(uint64_t phys, uint32_t w, uint32_t h, uint32_t stride)
++{
++	uint32_t mode = 0;
++	PE_parse_boot_argn("sweetscan", &mode, sizeof(mode));
++	if (mode == 0 || !so_map()) {
++		return 0;
++	}
++	int found = -1, count = 0;
++	for (int i = 0; i < 4; i++) {
++		uint32_t b = so_pipes[i].base;
++		printf("SWEET SCAN: %s size 0x%08x xy 0x%08x out 0x%08x at 0x%08x addr 0x%08x stride 0x%08x fmt 0x%08x "
++		    "unpack 0x%08x op 0x%08x\n", so_pipes[i].name, so_rd(b), so_rd(b + 0x8), so_rd(b + 0xc), so_rd(b + 0x10),
++		    so_rd(b + 0x14), so_rd(b + 0x24), so_rd(b + 0x30), so_rd(b + 0x34), so_rd(b + 0x38));
++		if (so_rd(b + SO_SRC0_ADDR) == (uint32_t)phys) {
++			found = i;
++			count++;
++		}
++	}
++	printf("SWEET SCAN: CTL0 layer 0x%08x ext 0x%08x top 0x%08x flush 0x%08x; CTL1 layer 0x%08x; VIG0 scaler 0x%08x\n",
++	    so_rd(SO_CTL), so_rd(SO_CTL + 0x40), so_rd(SO_CTL + 0x14), so_rd(SO_CTL_FLUSH), so_rd(0x2200),
++	    so_rd(0x5000 + SO_QSEED_OP));
++	bool bypass = so_smmu_bypassed();
++	const char *why = NULL;
++	if (phys >> 32 || count != 1) {
++		why = "not exactly one pipe on the boot framebuffer";
++	} else {
++		uint32_t b = so_pipes[found].base, size = h << 16 | w;
++		if (so_rd(b + SO_SRC_SIZE) != size || so_rd(b + SO_OUT_SIZE) != size || so_rd(b + SO_YSTRIDE0) != stride) {
++			why = "another size or stride";
++		} else if (found == 0 && (so_rd(b + SO_QSEED_OP) & 1u)) {
++			why = "the scaler is on";
++		} else if ((so_rd(SO_CTL) & 0x00ffffffu) == 0) {
++			why = "CTL0 shows nothing";
++		} else if (so_rd(SO_CTL_FLUSH) & so_pipes[found].flush) {
++			why = "a flush is still pending";
++		} else if (!bypass) {
++			why = "the SMMU translates or blocks the display";
++		}
++	}
++	if (why == NULL && mode < 2) {
++		why = "only looking (sweetscan=1)";
++	}
++	if (why != NULL) {
++		printf("SWEET SCAN: off: %s; frames are copied\n", why);
++		return 0;
++	}
++	so_xy = so_rd(so_pipes[found].base + SO_SRC_XY);
++	so_addr = (uint32_t)phys;
++	so_stride = stride;
++	so_pipe = found;
++	printf("SWEET SCAN: on: %s shows iOS's frames directly\n", so_pipes[found].name);
++	return 1;
++}
++
++/* false: it did not take; the pipe is back on the boot framebuffer and stays there */
++bool
++sweet_so_flip(uint32_t pa, uint32_t stride, uint32_t x, uint32_t y)
++{
++	if (so_pipe < 0) {
++		return false;
++	}
++	if (so_point(pa, stride, y << 16 | x)) {
++		return true;
++	}
++	(void)so_point(so_addr, so_stride, so_xy);
++	printf("SWEET SCAN: a flip did not take in %u ms: off for this boot\n", SO_LATCH_MS);
++	so_pipe = -1;
++	return false;
++}
++
++/* back to the boot framebuffer */
++bool
++sweet_so_restore(void)
++{
++	return so_pipe >= 0 && so_point(so_addr, so_stride, so_xy);
++}
++#endif
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4dd90de..393393c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -44,6 +44,12 @@
+  * sweetfb_swapwait (default 1): a swap waits (SWEET_FB_SWAP_WAIT_MS cap) until
+  * the previous frame has been copied, so CA does not draw into it too early.
+  * Neither waits before the GPU service is up. FBSYNC logs both every 5 s.
++ *
++ * sweetscan=2 (bsd/dev/sweet_scanout.c): the display reads backboardd's frames
++ * where they are. backboardd draws into two surfaces in turn, so a swap then
++ * returns only once the display has moved to its frame and left the other one,
++ * and the vsync timer is lined up with that moment. Frames that cannot be shown
++ * that way are copied, with the display back on the boot framebuffer.
+  */
+ #include "SweetSurface.h"
+ 
+@@ -54,6 +60,9 @@ extern void sweet_bl_level(unsigned num, unsigned den);
+ extern void sweet_bl_off(void);
+ extern void sweet_bl_on(void);
+ extern int sweet_console_muted;         /* osfmk/console/serial_console.c */
++int sweet_so_init(uint64_t phys, uint32_t w, uint32_t h, uint32_t stride);     /* bsd/dev/sweet_scanout.c */
++bool sweet_so_flip(uint32_t pa, uint32_t stride, uint32_t x, uint32_t y);
++bool sweet_so_restore(void);
+ int sweet_gsvc_wait_idle(uint32_t timeout_ms);  /* bsd/dev/sweet_gsvc.c */
+ void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ }
+@@ -92,6 +101,11 @@ enum {
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
++#define SWEET_FB_TICK_AFTER_FLIP_US     500
++/* scanout pool: RAM of the low bank, which XNU does not manage and the device tree does not reserve */
++#define SWEET_FB_POOL_PA                0xe0000000ull
++#define SWEET_FB_POOL_SLOT              (16u << 20)
++#define SWEET_FB_POOL_N                 8u
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+ /*
+  * The iOS userland only has status bar / layout data for real iPhone
+@@ -143,12 +157,16 @@ public:
+ 	bool          fBacklight;     /* the backlight can be faded and switched */
+ 	bool          fBacklightDown; /* dimmed or off (vsync timer only) */
+ 	uint32_t      fOnTicks;       /* vsyncs since the display was asked on */
++	bool          fScan;          /* frames can be shown in place */
++	SweetSurface *fShown;         /* the surface the display reads, or NULL: fPixels */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	bool present(const uint8_t *rec);
++	bool flip(const uint8_t *rec);
++	void swapNow(const uint8_t *rec);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -184,6 +202,7 @@ static bool sweet_fb_gpu_up;            /* the service answered at least once */
+ static uint64_t sweet_fb_sync_n, sweet_fb_sync_abs, sweet_fb_sync_max, sweet_fb_sync_late, sweet_fb_sync_forced;
+ static uint32_t sweet_fb_sync_streak;
+ static uint64_t sweet_fb_swapwait_n, sweet_fb_swapwait_ms, sweet_fb_swapwait_late;
++static uint64_t sweet_fb_flips, sweet_fb_flip_abs, sweet_fb_copies, sweet_fb_copy_abs;
+ 
+ /* false if the GPU is still busy and the frame should wait */
+ static bool
+@@ -221,6 +240,14 @@ sweet_fb_sync_gpu(void)
+ static void
+ sweet_fb_sync_report(void)
+ {
++	if (sweet_fb_flips != 0 || sweet_fb_copies != 0) {
++		uint64_t f = 0, c = 0;
++		absolutetime_to_nanoseconds(sweet_fb_flips ? sweet_fb_flip_abs / sweet_fb_flips : 0, &f);
++		absolutetime_to_nanoseconds(sweet_fb_copies ? sweet_fb_copy_abs / sweet_fb_copies : 0, &c);
++		IOLog("SWEET SCAN: %llu frames shown in place, wait for the panel avg %llu us; %llu copied, avg %llu us\n",
++		    sweet_fb_flips, f / 1000, sweet_fb_copies, c / 1000);
++		sweet_fb_flips = sweet_fb_flip_abs = sweet_fb_copies = sweet_fb_copy_abs = 0;
++	}
+ 	if (sweet_fb_sync_n == 0 && sweet_fb_sync_late == 0) {
+ 		return;
+ 	}
+@@ -285,6 +312,10 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_gpusync", &sweet_fb_gpusync, sizeof(sweet_fb_gpusync));
+ 	PE_parse_boot_argn("sweetfb_swapwait", &sweet_fb_swapwait, sizeof(sweet_fb_swapwait));
+ 	fBacklight = sweet_bl_init() != 0;
++	fScan = fOffX >= 0 && fOffY >= 0 && sweet_so_init(fPhys, fWidth, fHeight, fRowBytes) != 0;
++	if (fScan) {
++		sweet_surface_pool_setup(SWEET_FB_POOL_PA, SWEET_FB_POOL_SLOT, SWEET_FB_POOL_N, fLogicalW, fLogicalH);
++	}
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -345,7 +376,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ 	/* light again once the first frame had time to reach the panel */
+ 	bool light = fb->fBacklightDown && ++fb->fOnTicks > SWEET_FB_BL_WAIT;
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	bool flush = fb->fDirty && !fb->fPresenting && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -405,6 +436,66 @@ get32(const uint8_t *p, uint32_t off)
+ 	return v;
+ }
+ 
++/*
++ * Show the frame where it is: one whole-display layer from the scanout pool.
++ * False: it has to be copied. Only while fPresenting is ours.
++ */
++bool
++AppleCLCD::flip(const uint8_t *rec)
++{
++	if (!fScan || (get32(rec, 0x104) & 0xfu) != 1u) {
++		return false;
++	}
++	SweetSurface *s = sweet_surface_copy(get32(rec, 0x54));
++	uint64_t pa = sweet_surface_pool_pa(s);
++	uint32_t w = get32(rec, 0xcc), h = get32(rec, 0xd0);
++	bool ok = pa != 0 && get32(rec, 0x64) == 0 && get32(rec, 0x68) == 0 && get32(rec, 0xc4) == 0 &&
++	    get32(rec, 0xc8) == 0 && (w == 0 || w == fLogicalW) && (h == 0 || h == fLogicalH);
++	if (ok) {
++		uint64_t t0 = mach_absolute_time();
++		__asm__ volatile ("dsb sy");
++		ok = sweet_so_flip((uint32_t)(pa + s->offset), s->bytesPerRow, (uint32_t)fOffX, (uint32_t)fOffY);
++		if (ok) {
++			sweet_fb_flips++;
++			sweet_fb_flip_abs += mach_absolute_time() - t0;
++			SweetSurface *old = fShown;
++			fShown = s;             /* keeps the reference */
++			s = old;
++		} else {
++			fScan = false;
++			OSSafeReleaseNULL(fShown);
++		}
++	}
++	OSSafeReleaseNULL(s);
++	return ok;
++}
++
++/* A swap that returns once its frame is on the panel. */
++void
++AppleCLCD::swapNow(const uint8_t *rec)
++{
++	IOLockLock(fLock);
++	while (fPresenting) {
++		IOLockUnlock(fLock);
++		IOSleep(1);
++		IOLockLock(fLock);
++	}
++	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	fDirty = fPowerOff;             /* off: shown when it is on again */
++	fPresenting = !fPowerOff;
++	bool off = fPowerOff;
++	IOLockUnlock(fLock);
++	if (off) {
++		return;
++	}
++	while (!present(rec)) {         /* the GPU is busy; the third try shows it anyway */
++	}
++	IOLockLock(fLock);
++	fPresenting = false;
++	IOLockUnlock(fLock);
++	fVsync->setTimeoutUS(SWEET_FB_TICK_AFTER_FLIP_US);
++}
++
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+ 
+@@ -418,6 +509,10 @@ static uint64_t sweet_fb_swap_count;
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
++	if (fScan && sweet_fb_gpu_up) {
++		swapNow(rec);
++		return;
++	}
+ 	IOLockLock(fLock);
+ 	uint32_t waited = 0;
+ 	while (sweet_fb_swapwait && sweet_fb_gpu_up && !fPowerOff && (fDirty || fPresenting) &&
+@@ -459,6 +554,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	if (flip(rec)) {
++		return true;
++	}
++	uint64_t t0 = mach_absolute_time();
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -538,6 +637,14 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
++	sweet_fb_copies++;
++	sweet_fb_copy_abs += mach_absolute_time() - t0;
++	if (fShown != NULL) {
++		__asm__ volatile ("dsb sy");
++		if (sweet_so_restore()) {
++			OSSafeReleaseNULL(fShown);
++		}
++	}
+ 	return true;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index ad0c886..b93d9a5 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -360,6 +360,9 @@ SweetGPUUserClient::syncImports(void)
+ {
+ 	for (uint32_t i = 0; i < SWEET_GPU_CLIENT_BOS; i++) {
+ 		struct sweet_gpu_bo *bo = &fBOs[i];
++		if (bo->surface != NULL && bo->surface->poolSlot != 0) {
++			continue;       /* never cached, and flush_dcache64 panics outside XNU's RAM */
++		}
+ 		for (uint32_t p = 0; bo->handle != 0 && bo->pa != NULL && p < bo->npages; p++) {
+ 			flush_dcache64((addr64_t)bo->pa[p], SWEET_GPU_PAGE, TRUE);
+ 		}
+@@ -484,7 +487,9 @@ SweetGPUUserClient::boImport(IOExternalMethodArguments *args)
+ 	for (uint32_t p = 0; p < npages; p++) {
+ 		IOByteCount seg = 0;
+ 		pa[p] = mem->getPhysicalSegment((IOByteCount)p * SWEET_GPU_PAGE, &seg, kIOMemoryMapperNone);
+-		flush_dcache64((addr64_t)pa[p], SWEET_GPU_PAGE, TRUE);
++		if (s->poolSlot == 0) {
++			flush_dcache64((addr64_t)pa[p], SWEET_GPU_PAGE, TRUE);
++		}
+ 	}
+ 	uint32_t handle = 0;
+ 	uint64_t gpu_va = 0;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index a047ed1..93b0f05 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -86,9 +86,81 @@ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ 
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
++static struct {
++	uint64_t phys;
++	uint32_t slot, n, w, h, used, zeroed;
++} sweet_pool;
++
++void
++sweet_surface_pool_setup(uint64_t phys, uint32_t slot, uint32_t n, uint32_t w, uint32_t h)
++{
++	sweet_pool.phys = phys;
++	sweet_pool.slot = slot;
++	sweet_pool.w = w;
++	sweet_pool.h = h;
++	sweet_pool.n = n;
++}
++
++uint64_t
++sweet_surface_pool_pa(SweetSurface *s)
++{
++	return s != NULL && s->poolSlot != 0 ? sweet_pool.phys + (uint64_t)(s->poolSlot - 1) * sweet_pool.slot : 0;
++}
++
++/* Back a new surface with a pool buffer; false: it gets ordinary memory. */
++static bool
++sweet_pool_take(SweetSurface *s)
++{
++	char name[32];
++	if (sweet_pool.n == 0 || s->width != sweet_pool.w || s->height != sweet_pool.h || s->planeCount > 1 ||
++	    s->pixelFormat != 0x42475241 || s->bytesPerElement != 4 || s->allocSize > sweet_pool.slot) {
++		return false;
++	}
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "backboardd") != 0) {
++		return false;
++	}
++	uint32_t i = 0;
++	IOLockLock(sweet_surface_lock);
++	while (i < sweet_pool.n && (sweet_pool.used & (1u << i))) {
++		i++;
++	}
++	if (i < sweet_pool.n) {
++		sweet_pool.used |= 1u << i;
++	}
++	IOLockUnlock(sweet_surface_lock);
++	if (i == sweet_pool.n) {
++		IOLog("SWEET SCAN: all %u buffers taken, a frame surface gets ordinary memory\n", i);
++		return false;
++	}
++	s->poolSlot = (uint8_t)(i + 1);         /* free() gives it back */
++	s->memory = IOMemoryDescriptor::withPhysicalAddress(sweet_surface_pool_pa(s), s->allocSize, kIODirectionInOut);
++	s->mapCache = kIOMapWriteCombineCache;
++	uintptr_t va = s->kernelAddress();
++	if (va == 0) {
++		OSSafeReleaseNULL(s->memory);
++		IOLockLock(sweet_surface_lock);
++		sweet_pool.used &= ~(1u << i);
++		IOLockUnlock(sweet_surface_lock);
++		s->poolSlot = 0;
++		return false;
++	}
++	/* once is enough: only backboardd ever draws in it */
++	if (!(sweet_pool.zeroed & (1u << i))) {
++		bzero((void *)va, s->allocSize);
++		OSBitOrAtomic(1u << i, &sweet_pool.zeroed);
++	}
++	return true;
++}
++
+ void
+ SweetSurface::free()
+ {
++	if (poolSlot != 0) {
++		IOLockLock(sweet_surface_lock);
++		sweet_pool.used &= ~(1u << (poolSlot - 1));
++		IOLockUnlock(sweet_surface_lock);
++	}
+ 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+@@ -757,6 +829,12 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			OSSafeReleaseNULL(mem);
+ 		}
+ 	}
++	if (ret == kIOReturnSuccess && client == 0 && s->memory == NULL && sweet_pool_take(s)) {
++		how = " scanout";
++		if (!sweet_surface_publish(s)) {
++			ret = kIOReturnNoResources;
++		}
++	}
+ 	if (ret == kIOReturnSuccess && s->memory == NULL) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 7c19a88..b0b79e5 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -37,6 +37,7 @@ public:
+ 
+ 	IOMemoryDescriptor       *memory;       /* pixels (buffer, physical or the creator's pages) */
+ 	IOOptionBits              mapCache;     /* cache mode for user mappings */
++	uint8_t                   poolSlot;     /* 1 + its scanout pool buffer, 0: none */
+ 	bool                      clientWired;  /* memory is the creator's pages, prepared until free */
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+@@ -59,6 +60,14 @@ SweetSurface *sweet_surface_copy(uint32_t id);
+ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
+ 
++/*
++ * Scanout pool: n (at most 32) buffers of slot bytes from phys up, outside the
++ * RAM XNU manages, for backboardd's w x h BGRA frames. The display reads them
++ * in place. pool_pa: where a pool surface is, or 0.
++ */
++void sweet_surface_pool_setup(uint64_t phys, uint32_t slot, uint32_t n, uint32_t w, uint32_t h);
++uint64_t sweet_surface_pool_pa(SweetSurface *surface);
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 
